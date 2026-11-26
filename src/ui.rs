@@ -364,21 +364,26 @@ Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
             }
             lines.push(Line::from(""));
             let mut hint = Vec::new();
-            if v.status == 0 {
-                hint.push("Enter/C cargar como venta");
-            }
-            if v.kind == 2 && v.remain < -0.005 {
-                hint.push("P reembolsar (total o en partes)");
-            }
-            if v.status >= 1 && (v.kind == 0 || v.kind == 3) && !v.paye && v.remain > 0.005 {
-                hint.push("P pagar/abonar");
-            }
-            if v.status >= 1 && (v.kind == 0 || v.kind == 3) && v.paye {
-                hint.push("N nota crédito (devolución)");
+            if v.readonly {
+                // Opened from the payment screen: review and print only.
+                hint.push("Vista del cobro: se cobra en la pantalla de pago");
+            } else {
+                if v.status == 0 {
+                    hint.push("Enter/C cargar como venta");
+                }
+                if v.kind == 2 && v.remain < -0.005 {
+                    hint.push("P reembolsar (total o en partes)");
+                }
+                if v.status >= 1 && (v.kind == 0 || v.kind == 3) && !v.paye && v.remain > 0.005 {
+                    hint.push("P pagar/abonar");
+                }
+                if v.status >= 1 && (v.kind == 0 || v.kind == 3) && v.paye {
+                    hint.push("N nota crédito (devolución)");
+                }
             }
             hint.push("I imprimir");
             hint.push("G guardar PDF");
-            hint.push("Esc cierra");
+            hint.push(if v.readonly { "Esc vuelve al cobro" } else { "Esc cierra" });
             lines.push(Line::from(hint.join(" · ")));
             f.render_widget(Paragraph::new(lines).block(block("Factura")), area);
         }
@@ -533,7 +538,7 @@ fn draw_payment(f: &mut Frame, app: &App, p: &Payment) {
     }
     f.render_widget(Paragraph::new(body).block(block("Monto")).wrap(Wrap { trim: true }), rows[2]);
     let v_hint = if p.refund { "" } else if p.validated { "  V condición de pago" } else { "  V validar sin pago" };
-    shortcuts(f, rows[3], &format!(" ↑↓/1-9 Método  Enter Confirmar{v_hint}  D descuento  Esc Atrás  Ctrl+Q Salir"));
+    shortcuts(f, rows[3], &format!(" ↑↓/1-9 Método  Enter Confirmar{v_hint}  D descuento  I factura/imprimir  Esc Atrás"));
 }
 
 fn draw_done(f: &mut Frame, d: &Done) {
@@ -809,6 +814,7 @@ mod tests {
                     lines: (0..14).map(|i| (format!("Producto {i}"), 1.0, 10.0)).collect(),
                     payments: vec![("CB".into(), 40.0, "2026-10-25".into())],
                     scroll: 3,
+                    readonly: false,
                 }),
                 Modal::Confirm(ConfirmKind::OpenCash),
                 Modal::Customer { query: "a".into(), items: vec![], sel: 0, dirty: true, new_name: None },

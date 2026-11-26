@@ -381,6 +381,8 @@ pub struct InvoiceView {
     /// (method, amount, date)
     pub payments: Vec<(String, f64, String)>,
     pub scroll: usize,
+    /// true = opened from the payment screen: only review and print, the actions are disabled.
+    pub readonly: bool,
 }
 
 pub enum Modal {
@@ -1840,6 +1842,13 @@ impl App {
                         }
                     }
                 }
+                KeyCode::Char('i') | KeyCode::Char('I') => {
+                    // Summary of the invoice being paid (lines, payments, terms) with its print
+                    // option; Esc comes back to this screen with the payment as it was.
+                    p.note = None;
+                    p.error = None;
+                    self.open_invoice_readonly(p.invoice_id);
+                }
                 KeyCode::Char('d') | KeyCode::Char('D') => {
                     // Apply one of the thirdparty's fixed-amount credits (advance / credit note).
                     p.note = None;
@@ -3058,6 +3067,22 @@ mod e2e {
         key(&mut app, KeyCode::Enter);
         typ(&mut app, "4000");
         key(&mut app, KeyCode::Enter);
+        // I: resumen de la factura en cobro, con su opción de imprimir; Esc vuelve al cobro intacto
+        key(&mut app, KeyCode::Char('i'));
+        {
+            let Modal::Invoice(v) = &app.modal else { panic!("esperaba el resumen: {:?}", app.status) };
+            assert!(v.readonly, "desde el cobro no se reabre el ciclo de la factura");
+            assert!(!v.lines.is_empty() && v.payments.len() == 1, "líneas y el abono de esta pantalla");
+            assert_eq!(v.remain, 7900.0);
+        }
+        key(&mut app, KeyCode::Char('p')); // bloqueado: la factura se sigue cobrando aquí
+        assert!(app.status.clone().map(|s| s.0.contains("Está en el cobro")).unwrap_or(false), "{:?}", app.status);
+        key(&mut app, KeyCode::Esc);
+        {
+            let Screen::Payment(p) = &app.screen else { panic!("Esc vuelve al cobro: {:?}", app.status) };
+            assert_eq!(p.made.len(), 1, "el abono sigue ahí");
+            assert_eq!(p.due(), 7900.0);
+        }
         key(&mut app, KeyCode::Enter); // same method again (Choose -> Amount), then the rest with empty amount
         key(&mut app, KeyCode::Enter);
         key(&mut app, KeyCode::Char('s'));

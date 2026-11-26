@@ -78,6 +78,10 @@ then T/P decide whether the money goes back at once or in parts.
   is registered, the balance drops and you stay on the payment screen to add another one, with the same or
   another method (cash, card, transfer...). Payments stack until the balance is 0.
 - **Empty amount** = the whole balance, after a confirmation dialog (S/N).
+- **I — resumen de la factura.** Opens the same invoice view as F7 (lines, totals, payments, terms and
+  due date) on top of the payment screen, with `I imprimir` / `G guardar PDF`. There the invoice actions
+  are locked (a note says so): `Esc` returns to the payment screen with the partial payments already
+  registered, so the charge in progress can never be lost from that view.
 - Cash may exceed the balance (change is shown); any other method cannot.
 - After the first payment the invoice is validated. Esc then asks to leave it **pending**; it can be paid
   later with Alt+F5 (invoices of this terminal with `paye = 0`), also partially.

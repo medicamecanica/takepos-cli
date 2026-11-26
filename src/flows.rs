@@ -1017,6 +1017,15 @@ impl App {
         }
     }
 
+    /// Summary of the invoice being paid: same view as F7 but locked to review and print, so the
+    /// payment screen (and its partial payments) is not lost. Esc returns to it.
+    pub(crate) fn open_invoice_readonly(&mut self, id: i64) {
+        self.open_invoice(id);
+        if let Modal::Invoice(v) = &mut self.modal {
+            v.readonly = true;
+        }
+    }
+
     /// Loads one invoice into a read-only view (lines, totals, payments).
     pub(crate) fn open_invoice(&mut self, id: i64) {
         let Some(api) = self.api() else { return };
@@ -1068,6 +1077,7 @@ impl App {
             lines,
             payments,
             scroll: 0,
+            readonly: false,
         });
     }
 
@@ -1085,6 +1095,13 @@ impl App {
             }
             KeyCode::PageUp => v.scroll = v.scroll.saturating_sub(8),
             KeyCode::PageDown => v.scroll = (v.scroll + 8).min(v.lines.len().saturating_sub(1)),
+            // Opened from the payment screen: reviewing and printing only, so the payment in
+            // progress (partial payments included) cannot be thrown away from here.
+            KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter | KeyCode::Char('c') | KeyCode::Char('C')
+                if v.readonly =>
+            {
+                self.warn("Está en el cobro: Enter/Esc vuelven a la pantalla de pago");
+            }
             KeyCode::Char('p') | KeyCode::Char('P') => {
                 // A credit note is refunded with the same cycle as an invoice, in parts if needed.
                 if v.kind == 2 && v.remain < -0.005 {
