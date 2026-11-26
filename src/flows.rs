@@ -154,12 +154,28 @@ impl App {
                 }
             }
             FormKind::NewAdvance => {
-                let Some(amount) = parse_amount(&f.values[0]).filter(|v| *v > 0.0) else {
-                    self.warn("Monto inválido");
+                let Some(initial) = parse_amount(&f.values[0]).filter(|v| *v > 0.0) else {
+                    self.warn("Monto recibido inválido");
                     return Some(Modal::Form(f));
                 };
-                let concept = f.values[1].trim().to_string();
-                match self.create_advance(amount, &concept) {
+                // The advance is invoiced for its total; the customer pays the first installment now.
+                let total = if f.values[1].trim().is_empty() {
+                    initial
+                } else {
+                    match parse_amount(&f.values[1]).filter(|v| *v > 0.0) {
+                        Some(t) => t,
+                        None => {
+                            self.warn("Total del anticipo inválido");
+                            return Some(Modal::Form(f));
+                        }
+                    }
+                };
+                if initial > total + 0.005 {
+                    self.warn(format!("La cuota inicial ({}) no puede superar el total del anticipo ({})", money(initial), money(total)));
+                    return Some(Modal::Form(f));
+                }
+                let concept = f.values[2].trim().to_string();
+                match self.create_advance(total, initial, &concept) {
                     Ok(m) => self.info(m),
                     Err(e) => self.err(e),
                 }
@@ -640,8 +656,12 @@ impl App {
                     self.modal = Modal::Form(Form::new(
                         FormKind::NewAdvance,
                         "Nuevo anticipo",
-                        "Se factura (tipo anticipo), se cobra en efectivo y queda como crédito",
-                        &[("Monto recibido", String::new(), true), ("Concepto", String::new(), false)],
+                        "Se factura el total como anticipo y se cobra ahora la cuota inicial; queda a crédito al completarse",
+                        &[
+                            ("Monto recibido (cuota inicial)", String::new(), true),
+                            ("Total del anticipo (vacío = lo recibido)", String::new(), true),
+                            ("Concepto", String::new(), false),
+                        ],
                     ));
                 }
                 None
@@ -677,7 +697,7 @@ impl App {
     }
 
     /// Deposit invoice (type 3) → validate → cash payment → markAsCreditAvailable.
-    fn create_advance(&mut self, amount: f64, concept: &str) -> Result<String> {
+    fn create_advance(&mut self, total: f64, initial: f64, concept: &str) -> Result<String> {
         let cust = self.customer.clone().ok_or_else(|| anyhow!("Sin cliente"))?;
         let api = self.api.clone().ok_or_else(|| anyhow!("Sin sesión"))?;
         self.drain = true;
@@ -693,14 +713,26 @@ impl App {
         let id = api.create_invoice(&body)?;
         let desc = if concept.is_empty() { "Anticipo".to_string() } else { format!("Anticipo - {concept}") };
         let built = api
-            .add_line(id, &json!({ "desc": desc, "subprice": amount, "qty": 1, "tva_tx": 0, "product_type": 1 }))
+            .add_line(id, &json!({ "desc": desc, "subprice": total, "qty": 1, "tva_tx": 0, "product_type": 1 }))
             .and_then(|_| api.validate_invoice(id, 0));
         if let Err(e) = built {
             let _ = api.delete_invoice(id);
             return Err(e);
         }
         let reference = api.get_invoice(id).map(|v| vs(&v, "ref")).unwrap_or_else(|_| format!("#{id}"));
-        api.add_payment(id, m.id, m.bank_id, &reference).map_err(|e| anyhow!("Anticipo {reference} validado pero el cobro falló: {e:#}"))?;
+        // The invoice carries the total; only the first installment is collected now.
+        let pending = rd(total - initial);
+        api.add_payment_amount(id, m.id, m.bank_id, &reference, initial)
+            .map_err(|e| anyhow!("Anticipo {reference} validado pero el cobro de {} falló: {e:#}", money(initial)))?;
+        let remain = api.get_invoice(id).map(|v| vf(&v, "remaintopay")).unwrap_or(pending);
+        if remain > 0.005 {
+            return Ok(format!(
+                "Anticipo {reference} por {} · recibido {} · saldo {}. Al completarlo desde Alt+F5 queda a crédito",
+                money(total),
+                money(initial),
+                money(remain)
+            ));
+        }
         // A paid deposit invoice is already available credit. Dolibarr answers "Already paid"
         // when there is nothing left to mark, so only fail when the invoice is really unpaid.
         if let Err(e) = api.mark_credit_available(id) {
@@ -709,7 +741,7 @@ impl App {
                 return Err(anyhow!("Anticipo {reference} cobrado pero no quedó como crédito: {e:#}"));
             }
         }
-        Ok(format!("Anticipo {reference} por {} recibido: ya está disponible (Alt+F6 → Aplicar)", money(amount)))
+        Ok(format!("Anticipo {reference} por {} recibido: ya está disponible (Alt+F6 → Aplicar)", money(total)))
     }
 
     // ---------- pending invoices: pay or add a partial payment (Alt+F5) ----------
@@ -743,8 +775,9 @@ impl App {
         if vi(&inv, "status") < 1 || vi(&inv, "paye") == 1 || remain <= 0.005 {
             return self.warn("La factura ya está pagada o no está validada");
         }
-        if vi(&inv, "type") != 0 {
-            return self.warn("Solo se cobran facturas estándar");
+        // Standard sales and advances (deposits) with a pending installment are collected here.
+        if !matches!(vi(&inv, "type"), 0 | 3) {
+            return self.warn("Solo se cobran facturas estándar y anticipos con saldo");
         }
         let methods = match self.pay_setup(&api) {
             Ok(m) => m,
@@ -779,6 +812,7 @@ impl App {
             refund: false,
             condition: invoice_terms(&inv),
             due_ts: invoice_due_ts(&inv),
+            kind: vi(&inv, "type"),
         });
     }
 
@@ -831,6 +865,7 @@ impl App {
             refund: true,
             condition: invoice_terms(&inv),
             due_ts: invoice_due_ts(&inv),
+            kind: vi(&inv, "type"),
         });
     }
 

@@ -615,20 +615,6 @@ impl Api {
             .collect())
     }
 
-    /// POST /invoices/{id}/payments pays the whole REMAINING amount (negative for credit notes).
-    pub fn add_payment(&self, invoice_id: i64, payment_id: i64, account_id: i64, num_payment: &str) -> Result<()> {
-        let body = json!({
-            "datepaye": now_ts().to_string(),
-            "paymentid": payment_id,
-            "closepaidinvoices": "yes",
-            "accountid": account_id,
-            "num_payment": num_payment,
-            "comment": "takepos-tui"
-        });
-        self.need(self.call(Method::POST, &format!("/invoices/{invoice_id}/payments"), &[], Some(&body))?, "factura")?;
-        Ok(())
-    }
-
     /// Partial or full payment of an invoice with a given amount (POST /invoices/paymentsdistributed).
     /// Payments stack: each call adds one payment; the invoice closes when the remainder reaches 0.
     pub fn add_payment_amount(&self, invoice_id: i64, payment_id: i64, account_id: i64, num_payment: &str, amount: f64) -> Result<()> {
@@ -677,10 +663,11 @@ impl Api {
         self.list(&format!("/invoices/{id}/payments"), &[])
     }
 
-    /// Validated, not fully paid invoices of this terminal (candidates to receive a payment).
+    /// Validated invoices of this terminal with a balance (candidates to receive a payment):
+    /// standard sales and the advances (type 3) whose initial installment is still short.
     pub fn list_pending(&self, limit: u32, terminal: &str) -> Result<Vec<Value>> {
         let t = sanitize(terminal);
-        let filter = format!("(t.module_source:=:'takepos') and (t.pos_source:=:'{t}') and (t.paye:=:0) and (t.type:=:0)");
+        let filter = format!("(t.module_source:=:'takepos') and (t.pos_source:=:'{t}') and (t.paye:=:0)");
         let q = [
             ("sqlfilters", filter),
             ("status", "unpaid".to_string()),
@@ -688,7 +675,7 @@ impl Api {
             ("sortorder", "DESC".to_string()),
             ("limit", limit.to_string()),
         ];
-        self.list("/invoices", &q)
+        Ok(self.list("/invoices", &q)?.into_iter().filter(|i| matches!(vi(i, "type"), 0 | 3)).collect())
     }
 
     pub fn set_to_paid(&self, id: i64) -> Result<()> {

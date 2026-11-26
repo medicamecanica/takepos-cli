@@ -184,6 +184,8 @@ pub struct Payment {
     pub condition: String,
     /// `date_lim_reglement` of the invoice; 0 = none.
     pub due_ts: i64,
+    /// Dolibarr invoice type: 0 standard, 2 credit note, 3 deposit (an advance).
+    pub kind: i64,
 }
 
 impl Payment {
@@ -1746,6 +1748,7 @@ impl App {
             refund: false,
             condition: String::new(),
             due_ts: 0,
+            kind: 0,
         });
     }
 
@@ -2111,6 +2114,12 @@ impl App {
                 p.error = Some(format!("No se pudo cerrar la factura como pagada: {e:#}. Enter reintenta."));
                 p.stage = PayStage::Choose;
                 return None;
+            }
+        }
+        // An advance only becomes available credit when its deposit invoice is fully paid.
+        if !refund && p.kind == 3 {
+            if let Err(e) = api.mark_credit_available(p.invoice_id) {
+                p.note = Some(format!("Anticipo cobrado; no quedó como crédito: {e:#}. Complete desde Dolibarr."));
             }
         }
         let reference = if p.reference.is_empty() { format!("#{}", p.invoice_id) } else { p.reference.clone() };
@@ -2735,6 +2744,52 @@ mod e2e {
         key(&mut app, KeyCode::Char('1')); // 1 = aplicar anticipos/créditos disponibles
         assert!(matches!(app.modal, Modal::Credits { .. }), "{:?}", app.status);
         assert!(!app.status.clone().map(|s| s.0.contains("Seleccione un cliente")).unwrap_or(false), "{:?}", app.status);
+    }
+
+    #[test]
+    fn advance_with_an_initial_installment_waits_for_the_balance() {
+        let Some(url) = mock() else { return };
+        let mut app = App::new();
+        app.cfg = Config { base_url: url.clone(), decimals: 0, ..Config::default() };
+        set_decimals(0);
+        app.start_session("tok").expect("login");
+        assert_eq!(app.customer.as_ref().map(|c| c.id), Some(5), "cliente por defecto del terminal");
+
+        // Alt+F6 → 2 (nuevo anticipo): 4000 ahora de un total de 10000
+        app.on_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::ALT));
+        key(&mut app, KeyCode::Char('2'));
+        let Modal::Form(f) = &app.modal else { panic!("esperaba el formulario: {:?}", app.status) };
+        assert_eq!(f.labels.len(), 3);
+        assert!(f.labels[0].contains("cuota inicial") && f.labels[1].contains("Total"), "{:?}", f.labels);
+        typ(&mut app, "4000");
+        key(&mut app, KeyCode::Tab);
+        typ(&mut app, "10000");
+        key(&mut app, KeyCode::Enter); // pasa a Concepto
+        key(&mut app, KeyCode::Enter); // envía
+        let msg = app.status.clone().unwrap().0;
+        let (total, paid, due) = (money(10_000.0), money(4_000.0), money(6_000.0));
+        assert!(
+            msg.contains(&format!("por {total}")) && msg.contains(&format!("recibido {paid}")) && msg.contains(&format!("saldo {due}")),
+            "{msg}"
+        );
+        assert!(app.credits.is_empty(), "el anticipo no es crédito hasta completar el saldo");
+
+        // Alt+F5: el anticipo aparece pendiente; se cobra el saldo y entonces queda a crédito
+        app.on_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::ALT));
+        assert!(matches!(app.modal, Modal::Drafts { kind: DraftKind::Pending, .. }), "{:?}", app.status);
+        key(&mut app, KeyCode::Enter);
+        let Screen::Payment(p) = &app.screen else { panic!("{:?}", app.status) };
+        assert_eq!(p.kind, 3, "es la factura de anticipo");
+        assert_eq!(p.due(), 6000.0, "solo la cuota pendiente");
+        pay_full(&mut app);
+        assert!(matches!(app.screen, Screen::Done(_)), "{:?}", app.status);
+        let log = reqwest::blocking::Client::new()
+            .get(format!("{url}/__log"))
+            .header("DOLAPIKEY", "tok")
+            .send()
+            .and_then(|r| r.text())
+            .unwrap_or_default();
+        assert!(log.contains("markAsCreditAvailable"), "el anticipo completo queda a crédito: {log}");
     }
 
     #[test]

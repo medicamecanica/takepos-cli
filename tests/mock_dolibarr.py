@@ -94,7 +94,7 @@ class H(BaseHTTPRequestHandler):
                 total(v)
                 if st is None: return (not rm) or rm[1] in v["ref"]
                 if st == "nodrafts": return v["status"] >= 1 and v["type"] == "0"
-                if st == "unpaid": return v["status"] >= 1 and v["paye"] == "0" and v["type"] == "0"
+                if st == "unpaid": return v["status"] >= 1 and v["paye"] == "0" and v["type"] in ("0", "3")
                 return v["status"] == 0
             return self.reply(200, [view(v) for v in S["inv"].values() if ok(v)][::-1])
         m = re.match(r"/invoices/ref/(.+)$", path)

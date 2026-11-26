@@ -120,6 +120,12 @@ validation (`usecreditnote`); the remaining amount is paid with the chosen metho
 thirdparty, so changing the customer removes them. A customer is required, and the terminal's default
 thirdparty counts: if the terminal brings one, Alt+F6 works without picking a customer first.
 
+Creating one (`Alt+F6` → `2`) asks for the **amount received (initial installment)**, the **total of the
+advance** (empty = the amount received) and an optional concept. The deposit invoice is created for the
+total and only the initial installment is collected; the balance stays pending, shows up in `Alt+F5`
+(`type 3` invoices included) and can be paid later. When the balance is settled the advance is marked
+as available credit (`markAsCreditAvailable`).
+
 ## Cash control
 When the backend is available and no cash control exists for today's date/terminal, the app suggests
 creating it right after login (opening amount). The closing report includes sales, credit notes, advances
@@ -131,9 +137,10 @@ received, advances applied, payments by method and per-user totals.
 - 2 live tests (all GET endpoints, and a real ticket print) that run only with credentials in the
   environment: `TAKEPOS_KEY` or `TAKEPOS_USER` + `TAKEPOS_PASS` (plus `TAKEPOS_URL`). Without them they
   are skipped, so `cargo test` stays offline.
-- 11 end-to-end tests that drive the real `App` with key events against a mock Dolibarr over HTTP:
+- 12 end-to-end tests that drive the real `App` with key events against a mock Dolibarr over HTTP:
   login → scan → minimum-price refusal → exact discount → card payment → print; advance as line;
-  advance as payment; credit note refunded whole and in parts; password login; settings server test;
+  advance as payment; advance with an initial installment, pending balance paid later and turned into
+  credit; credit note refunded whole and in parts; password login; settings server test;
   stacked partial payments; pending invoice paid with cash change.
 - 1 render test of every screen and modal at 120x40, 80x24 and 40x12.
 - Not tested against a real Dolibarr/TakePOS install: see VERIFY below.
