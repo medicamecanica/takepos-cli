@@ -223,8 +223,12 @@ pub struct Done {
     pub method: String,
     /// true = the money went out (refund of a credit note).
     pub refund: bool,
+    /// Dolibarr invoice type of what was closed: 0 standard, 2 credit note, 3 deposit (advance).
+    pub kind: i64,
     /// Balance left to collect: set when the invoice is validated without payment (deferred).
     pub pending: Option<f64>,
+    /// What was collected when the receipt is not a plain sale payment (an advance's installment).
+    pub note: Option<String>,
     pub print_msg: Option<String>,
     /// (filename, base64) returned by the print endpoint.
     pub doc: Option<(String, String)>,
@@ -2127,9 +2131,17 @@ impl App {
             p.stage = PayStage::Choose;
             p.tender.clear();
             p.note = Some(if refund {
-                format!("Reembolso registrado. Devuelto {} · pendiente {}. Elija otro método para completar.", money(p.paid()), money(p.due()))
+                format!(
+                    "Reembolso registrado. Devuelto {} · pendiente {}. Elija otro método para completar (I: resumen e impresión).",
+                    money(p.paid()),
+                    money(p.due())
+                )
             } else {
-                format!("Abono registrado. Pagado {} · saldo {}. Elija otro método para completar.", money(p.paid()), money(p.due()))
+                format!(
+                    "Abono registrado. Pagado {} · saldo {}. Elija otro método para completar (I: resumen e impresión).",
+                    money(p.paid()),
+                    money(p.due())
+                )
             });
             return None;
         }
@@ -2163,7 +2175,9 @@ impl App {
                 _ => "Varios métodos".to_string(),
             },
             refund,
+            kind: p.kind,
             pending: None,
+            note: None,
             print_msg: None,
             doc: None,
         })
@@ -2231,7 +2245,9 @@ impl App {
             change: 0.0,
             method: format!("Sin cobro{when}"),
             refund: false,
+            kind: p.kind,
             pending: Some(pending),
+            note: None,
             print_msg: None,
             doc: None,
         };
@@ -2327,6 +2343,14 @@ impl App {
                 if let Screen::Done(d) = &mut self.screen {
                     d.print_msg = Some(msg);
                 }
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                // The invoice just closed, as the summary: lines, payments and its print option.
+                let id = match &self.screen {
+                    Screen::Done(d) => d.invoice_id,
+                    _ => return,
+                };
+                self.open_invoice_readonly(id);
             }
             _ => {}
         }
@@ -2589,6 +2613,15 @@ mod e2e {
         assert!(d.print_msg.as_deref().unwrap_or("").contains("EPSON"), "{:?}", d.print_msg);
         assert!(d.doc.is_some());
         assert!(app.lines.is_empty() && app.draft_id.is_none());
+        // I: el resumen de la factura recién cobrada, imprimible, y Esc vuelve al recibo
+        key(&mut app, KeyCode::Char('i'));
+        {
+            let Modal::Invoice(v) = &app.modal else { panic!("esperaba el resumen: {:?}", app.status) };
+            assert!(v.paye && v.remain.abs() < 0.005, "pagada: {}", v.remain);
+            assert!(v.readonly && v.lines.len() == 1, "{:?}", v.lines);
+        }
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.screen, Screen::Done(_)), "Esc vuelve al recibo: {:?}", app.status);
     }
 
     #[test]
@@ -2661,6 +2694,16 @@ mod e2e {
         let Screen::Payment(p) = &app.screen else { panic!("sigue en la pantalla de reembolso: {:?}", app.status) };
         assert_eq!(p.made.len(), 1, "{:?}", p.error);
         assert_eq!(p.due(), 6900.0, "reembolso parcial de la nota crédito");
+        assert!(p.note.as_deref().unwrap_or("").contains("I: resumen e impresión"), "{:?}", p.note);
+        // I: resumen de la nota crédito (tipo 2) y su opción de imprimir, también en el reembolso
+        key(&mut app, KeyCode::Char('i'));
+        {
+            let Modal::Invoice(v) = &app.modal else { panic!("esperaba el resumen de la NC: {:?}", app.status) };
+            assert_eq!(v.kind, 2, "es una nota crédito");
+            assert!(v.readonly && v.remain < -0.005, "pendiente de reembolsar: {}", v.remain);
+        }
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.screen, Screen::Payment(_)), "Esc vuelve al reembolso: {:?}", app.status);
         // the rest, like any invoice: empty amount = the whole balance
         key(&mut app, KeyCode::Enter);
         key(&mut app, KeyCode::Enter);
@@ -2901,14 +2944,27 @@ mod e2e {
         key(&mut app, KeyCode::Enter); // envía otra vez
         key(&mut app, KeyCode::Down); // 30 jours
         key(&mut app, KeyCode::Enter); // crea el anticipo con esa condición
-        let msg = app.status.clone().unwrap().0;
-        assert!(msg.contains("condición: 30 jours"), "{msg}");
-        let (total, paid, due) = (money(10_000.0), money(4_000.0), money(6_000.0));
+        let Screen::Done(d) = &app.screen else { panic!("el anticipo deja su recibo: {:?}", app.status) };
+        assert_eq!(d.kind, 3, "es la factura de anticipo");
+        assert_eq!(d.total, 10_000.0);
+        assert_eq!(d.pending, Some(6_000.0), "solo se cobró la cuota inicial");
+        assert_eq!(d.method, "Cash/Caja");
+        let note = d.note.clone().unwrap_or_default();
         assert!(
-            msg.contains(&format!("por {total}")) && msg.contains(&format!("recibido {paid}")) && msg.contains(&format!("saldo {due}")),
-            "{msg}"
+            note.contains(&format!("Recibido {}", money(4_000.0))) && note.contains("condición: 30 jours") && note.contains("a crédito"),
+            "{note}"
         );
         assert!(app.credits.is_empty(), "el anticipo no es crédito hasta completar el saldo");
+        // I desde el recibo: resumen e impresión del anticipo recién creado
+        key(&mut app, KeyCode::Char('i'));
+        {
+            let Modal::Invoice(v) = &app.modal else { panic!("esperaba el resumen del anticipo: {:?}", app.status) };
+            assert!(v.kind == 3 && v.readonly && v.remain == 6_000.0, "{:?}", v.kind);
+        }
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.screen, Screen::Done(_)), "Esc vuelve al recibo: {:?}", app.status);
+        key(&mut app, KeyCode::Enter); // nueva venta
+        assert!(matches!(app.screen, Screen::Sale), "{:?}", app.status);
 
         // Alt+F5: el anticipo aparece pendiente; se cobra el saldo y entonces queda a crédito
         app.on_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::ALT));
@@ -2917,6 +2973,16 @@ mod e2e {
         let Screen::Payment(p) = &app.screen else { panic!("{:?}", app.status) };
         assert_eq!(p.kind, 3, "es la factura de anticipo");
         assert_eq!(p.due(), 6000.0, "solo la cuota pendiente");
+        // I: resumen del anticipo y su opción de imprimir, antes de cobrar el saldo
+        key(&mut app, KeyCode::Char('i'));
+        {
+            let Modal::Invoice(v) = &app.modal else { panic!("esperaba el resumen del anticipo: {:?}", app.status) };
+            assert_eq!(v.kind, 3, "anticipo");
+            assert!(v.readonly, "no se reabre el ciclo desde el cobro");
+            assert_eq!(v.remain, 6000.0, "el saldo que se va a cobrar");
+        }
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.screen, Screen::Payment(_)), "Esc vuelve al cobro: {:?}", app.status);
         pay_full(&mut app);
         assert!(matches!(app.screen, Screen::Done(_)), "{:?}", app.status);
         let log = reqwest::blocking::Client::new()

@@ -714,7 +714,12 @@ impl App {
             KeyCode::Enter => {
                 let term = items.get(sel).cloned();
                 match self.create_advance(total, initial, &concept, term.as_ref()) {
-                    Ok(m) => self.info(m),
+                    Ok(mut d) => {
+                        if self.cfg.auto_print && self.backend {
+                            self.do_print(&mut d);
+                        }
+                        self.screen = Screen::Done(d);
+                    }
                     Err(e) => self.err(e),
                 }
                 None
@@ -749,8 +754,9 @@ impl App {
     }
 
     /// Deposit invoice (type 3) → validate → cash payment → markAsCreditAvailable. `term` is the
-    /// payment condition chosen for it (0 = none), so the due date follows it.
-    fn create_advance(&mut self, total: f64, initial: f64, concept: &str, term: Option<&PayTerm>) -> Result<String> {
+    /// payment condition chosen for it (0 = none), so the due date follows it. Returns the receipt
+    /// (the done screen) so the deposit invoice can be reviewed and printed like any other payment.
+    fn create_advance(&mut self, total: f64, initial: f64, concept: &str, term: Option<&PayTerm>) -> Result<Done> {
         let cust = self.customer.clone().ok_or_else(|| anyhow!("Sin cliente"))?;
         let api = self.api.clone().ok_or_else(|| anyhow!("Sin sesión"))?;
         self.drain = true;
@@ -782,12 +788,29 @@ impl App {
             Some(t) if t.id > 0 => format!(" · condición: {}", t.text()),
             _ => String::new(),
         };
+        let receipt = |method: String, pending: Option<f64>, note: String| Done {
+            invoice_id: id,
+            reference: reference.clone(),
+            total,
+            tendered: None,
+            change: 0.0,
+            method,
+            refund: false,
+            kind: 3,
+            pending,
+            note: Some(note),
+            print_msg: None,
+            doc: None,
+        };
         if remain > 0.005 {
-            return Ok(format!(
-                "Anticipo {reference} por {} · recibido {} · saldo {}{when}. Al completarlo desde Alt+F5 queda a crédito",
-                money(total),
-                money(initial),
-                money(remain)
+            return Ok(receipt(
+                m.label.clone(),
+                Some(remain),
+                format!(
+                    "Recibido {}{when}: al completar el saldo {} desde Alt+F5 queda a crédito",
+                    money(initial),
+                    money(remain)
+                ),
             ));
         }
         // A paid deposit invoice is already available credit. Dolibarr answers "Already paid"
@@ -798,7 +821,11 @@ impl App {
                 return Err(anyhow!("Anticipo {reference} cobrado pero no quedó como crédito: {e:#}"));
             }
         }
-        Ok(format!("Anticipo {reference} por {} recibido{when}: ya está disponible (Alt+F6 → Aplicar)", money(total)))
+        Ok(receipt(
+            m.label.clone(),
+            None,
+            format!("Recibido {}{when}: el anticipo ya está disponible (Alt+F6 → Aplicar)", money(total)),
+        ))
     }
 
     // ---------- pending invoices: pay or add a partial payment (Alt+F5) ----------
@@ -1162,7 +1189,9 @@ impl App {
                             tendered: None,
                             change: 0.0,
                             method: String::new(),
+                            kind: 0,
                             pending: None,
+                            note: None,
                             print_msg: None,
                             doc: Some((vs(doc, "filename"), vs(doc, "base64"))),
                         };

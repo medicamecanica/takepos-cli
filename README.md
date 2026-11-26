@@ -82,6 +82,11 @@ then T/P decide whether the money goes back at once or in parts.
   due date) on top of the payment screen, with `I imprimir` / `G guardar PDF`. There the invoice actions
   are locked (a note says so): `Esc` returns to the payment screen with the partial payments already
   registered, so the charge in progress can never be lost from that view.
+- It works on every payment screen: a sale being paid (type 0), an open invoice or an advance with a
+  balance (type 3, from Alt+F5) and a credit note being refunded (type 2, shown as *POR REEMBOLSAR*).
+  After a partial payment the screen says so in the note (*I: resumen e impresión*).
+- The done screen (payment completed, validated without payment, advance created) keeps the same view
+  on `I`, plus `P imprimir` and `G guardar archivo`.
 - Cash may exceed the balance (change is shown); any other method cannot.
 - After the first payment the invoice is validated. Esc then asks to leave it **pending**; it can be paid
   later with Alt+F5 (invoices of this terminal with `paye = 0`), also partially.
@@ -141,7 +146,9 @@ to the form with its values intact. The term travels with the invoice at creatio
 The deposit invoice is created for the total and only the initial installment is collected; the balance
 stays pending, shows up in `Alt+F5` (`type 3` invoices included) and can be paid later, in parts. When
 the balance is settled the advance is marked as available credit (`markAsCreditAvailable`), and `V` in
-its payment screen changes its term, like any open invoice.
+its payment screen changes its term, like any open invoice. Creating the advance ends on the receipt
+(*ANTICIPO REGISTRADO*: total, amount received, term and pending balance) with `P imprimir`,
+`G guardar archivo` and `I` for the summary.
 
 ## Cash control
 When the backend is available and no cash control exists for today's date/terminal, the app suggests

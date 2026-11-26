@@ -341,6 +341,8 @@ Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
                 (0, _) => "BORRADOR",
                 (3, _) => "ABANDONADA",
                 (2, _) | (_, true) => "PAGADA",
+                // A credit note with a negative balance is money still to give back, not a sale.
+                _ if v.kind == 2 && v.remain < -0.005 => "POR REEMBOLSAR",
                 _ => "PENDIENTE DE PAGO",
             };
             let mut lines = vec![
@@ -542,25 +544,20 @@ fn draw_payment(f: &mut Frame, app: &App, p: &Payment) {
 }
 
 fn draw_done(f: &mut Frame, d: &Done) {
-    let area = centered(f.area(), 70, if d.pending.is_some() { 14 } else { 13 });
+    let extra = d.pending.is_some() as u16 + d.note.is_some() as u16;
+    let area = centered(f.area(), 70, 13 + extra);
     f.render_widget(Clear, area);
+    let (title, colour) = if d.refund {
+        ("REEMBOLSO REGISTRADO", Color::Yellow)
+    } else if d.kind == 3 {
+        ("ANTICIPO REGISTRADO", Color::Cyan)
+    } else if d.pending.is_some() {
+        ("FACTURA VALIDADA — SALDO PENDIENTE", Color::Cyan)
+    } else {
+        ("VENTA COMPLETADA", Color::Green)
+    };
     let mut lines = vec![
-        Line::from(Span::styled(
-            if d.refund {
-                "REEMBOLSO REGISTRADO"
-            } else if d.pending.is_some() {
-                "FACTURA VALIDADA — SALDO PENDIENTE"
-            } else {
-                "VENTA COMPLETADA"
-            },
-            Style::default().add_modifier(Modifier::BOLD).fg(if d.refund {
-                Color::Yellow
-            } else if d.pending.is_some() {
-                Color::Cyan
-            } else {
-                Color::Green
-            }),
-        )),
+        Line::from(Span::styled(title, Style::default().add_modifier(Modifier::BOLD).fg(colour))),
         Line::from(""),
         Line::from(format!("Factura: {}", d.reference)),
         Line::from(format!("{}: {}", if d.refund { "Reembolsado" } else { "Total" }, money(d.total))),
@@ -575,12 +572,15 @@ fn draw_done(f: &mut Frame, d: &Done) {
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )));
     }
+    if let Some(n) = &d.note {
+        lines.push(Line::from(Span::styled(n.clone(), Style::default().fg(Color::Green))));
+    }
     if let Some(m) = &d.print_msg {
         lines.push(Line::from(""));
         lines.push(Line::from(m.clone()));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from("Enter nueva venta · P imprimir · G guardar archivo"));
+    lines.push(Line::from("Enter nueva venta · P imprimir · G guardar archivo · I resumen"));
     f.render_widget(Paragraph::new(lines).alignment(Alignment::Left).block(block("Pago aceptado")).wrap(Wrap { trim: true }), area);
 }
 
@@ -843,7 +843,7 @@ mod tests {
                 }
                 render(&app, w, h);
             }
-            app.screen = Screen::Done(Done { invoice_id: 1, reference: "FA1".into(), total: 100.0, tendered: Some(200.0), change: 100.0, method: "Cash".into(), refund: false, pending: None, print_msg: Some("ok".into()), doc: None });
+            app.screen = Screen::Done(Done { invoice_id: 1, reference: "FA1".into(), total: 100.0, tendered: Some(200.0), change: 100.0, method: "Cash".into(), refund: false, kind: 0, pending: None, note: None, print_msg: Some("ok".into()), doc: None });
             render(&app, w, h);
             let data = json!({
                 "users": [{"id": 2, "name": "Ana"}],
