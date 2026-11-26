@@ -1,7 +1,13 @@
 # takepos-tui
 
-Terminal (ratatui) point of sale for Dolibarr v21+, keyboard-first, using the Dolibarr REST API plus the
-optional `takeposext` backend module (folder `../takeposext`, see its README).
+Terminal (ratatui) point of sale for Dolibarr v21+, keyboard-first, on top of the Dolibarr REST API.
+
+> **The `takeposext` module is required.** Install `module_takeposext-1.0.0.zip` (in this repository) in
+> Dolibarr before using the app: unzip it into `htdocs/custom/` (so `htdocs/custom/takeposext/` exists),
+> then open *Home → Setup → Modules/Applications* and enable **TakeposExt**. Enable the REST API too
+> (*Setup → Modules/Applications → API/Web services*) and log in with a user that has a Dolibarr API key.
+> The module depends on **TakePOS**, **Invoices** and **API/Web services**; without it the app cannot open
+> a session (every `/takeposext/...` call answers 404) and gives no sales, printing, cash control or reports.
 
 ## Build / run / test
     cargo run --release
