@@ -395,6 +395,8 @@ pub enum Modal {
     Consult { input: String, result: Vec<String> },
     Preview,
     AdvanceMenu(usize),
+    /// Payment terms of a new advance, before creating it (Enter creates, Esc returns the form).
+    AdvanceTerms { form: Box<Form>, items: Vec<PayTerm>, sel: usize, total: f64, initial: f64, concept: String },
     Credits { items: Vec<Credit>, sel: usize },
     CreditNote(CreditNoteDlg),
     Invoice(InvoiceView),
@@ -1233,6 +1235,7 @@ impl App {
             Modal::Drafts { items, sel, kind } => self.modal_drafts(k, items, sel, kind),
             Modal::Consult { input, result } => self.modal_consult(k, input, result),
             Modal::AdvanceMenu(sel) => self.modal_advance_menu(k, sel),
+            Modal::AdvanceTerms { form, items, sel, total, initial, concept } => self.modal_advance_terms(k, *form, items, sel, total, initial, concept),
             Modal::Credits { items, sel } => self.modal_credits(k, items, sel),
             Modal::CreditNote(d) => self.modal_credit_note(k, d),
             Modal::Invoice(v) => self.modal_invoice(k, v),
@@ -1822,10 +1825,7 @@ impl App {
                     } else {
                         if p.terms.is_empty() {
                             match self.api().map(|api| api.payment_terms()) {
-                                Some(Ok(mut list)) => {
-                                    list.insert(0, (0, String::new(), "Sin condición".to_string(), 0));
-                                    p.terms = list.into_iter().map(|(id, _, label, days)| PayTerm { id, label, days }).collect();
-                                }
+                                Some(Ok(list)) => p.terms = Self::term_list(list),
                                 Some(Err(e)) => p.error = Some(format!("{e:#}")),
                                 None => p.error = Some("Sin sesión: vuelva a iniciar sesión".into()),
                             }
@@ -2876,8 +2876,24 @@ mod e2e {
         key(&mut app, KeyCode::Tab);
         typ(&mut app, "10000");
         key(&mut app, KeyCode::Enter); // pasa a Concepto
-        key(&mut app, KeyCode::Enter); // envía
+        key(&mut app, KeyCode::Enter); // envía → condiciones de pago del anticipo
+        {
+            let Modal::AdvanceTerms { items, sel, total, initial, .. } = &app.modal else { panic!("esperaba las condiciones: {:?}", app.status) };
+            assert_eq!(*total, 10_000.0);
+            assert_eq!(*initial, 4_000.0);
+            assert_eq!(items[*sel].id, 1, "contado preseleccionado, como antes");
+        }
+        key(&mut app, KeyCode::Esc); // vuelve al formulario con los valores intactos
+        {
+            let Modal::Form(f) = &app.modal else { panic!("Esc vuelve al formulario: {:?}", app.status) };
+            assert_eq!(f.values[0], "4000");
+            assert_eq!(f.values[1], "10000");
+        }
+        key(&mut app, KeyCode::Enter); // envía otra vez
+        key(&mut app, KeyCode::Down); // 30 jours
+        key(&mut app, KeyCode::Enter); // crea el anticipo con esa condición
         let msg = app.status.clone().unwrap().0;
+        assert!(msg.contains("condición: 30 jours"), "{msg}");
         let (total, paid, due) = (money(10_000.0), money(4_000.0), money(6_000.0));
         assert!(
             msg.contains(&format!("por {total}")) && msg.contains(&format!("recibido {paid}")) && msg.contains(&format!("saldo {due}")),

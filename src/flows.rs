@@ -154,30 +154,28 @@ impl App {
                 }
             }
             FormKind::NewAdvance => {
-                let Some(initial) = parse_amount(&f.values[0]).filter(|v| *v > 0.0) else {
-                    self.warn("Monto recibido inválido");
-                    return Some(Modal::Form(f));
-                };
-                // The advance is invoiced for its total; the customer pays the first installment now.
-                let total = if f.values[1].trim().is_empty() {
-                    initial
-                } else {
-                    match parse_amount(&f.values[1]).filter(|v| *v > 0.0) {
-                        Some(t) => t,
-                        None => {
-                            self.warn("Total del anticipo inválido");
-                            return Some(Modal::Form(f));
-                        }
+                let (total, initial, concept) = match Self::advance_form(&f) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        self.warn(format!("{e:#}"));
+                        return Some(Modal::Form(f));
                     }
                 };
-                if initial > total + 0.005 {
-                    self.warn(format!("La cuota inicial ({}) no puede superar el total del anticipo ({})", money(initial), money(total)));
-                    return Some(Modal::Form(f));
-                }
-                let concept = f.values[2].trim().to_string();
-                match self.create_advance(total, initial, &concept) {
-                    Ok(m) => self.info(m),
-                    Err(e) => self.err(e),
+                let Some(api) = self.api() else { return None };
+                self.drain = true;
+                // The deposit invoice takes the term of the cashier, like any other sale: the
+                // dictionary is shown first and the invoice is created with the chosen one.
+                match api.payment_terms() {
+                    Ok(list) => {
+                        let items = Self::term_list(list);
+                        // A deposit is normally immediate: preselect "contado" (id 1) like before.
+                        let sel = items.iter().position(|t| t.id == 1).unwrap_or(0);
+                        self.modal = Modal::AdvanceTerms { form: Box::new(f), items, sel, total, initial, concept };
+                    }
+                    Err(e) => {
+                        self.err(e);
+                        return Some(Modal::Form(f));
+                    }
                 }
                 None
             }
@@ -674,6 +672,60 @@ impl App {
         }
     }
 
+    /// Reads the new-advance form: (total, initial installment, concept). The total defaults to the
+    /// amount received; the installment can never be more than the total.
+    fn advance_form(f: &Form) -> Result<(f64, f64, String)> {
+        let initial = parse_amount(&f.values[0]).filter(|v| *v > 0.0).ok_or_else(|| anyhow!("Monto recibido inválido"))?;
+        let total = if f.values[1].trim().is_empty() {
+            initial
+        } else {
+            parse_amount(&f.values[1]).filter(|v| *v > 0.0).ok_or_else(|| anyhow!("Total del anticipo inválido"))?
+        };
+        if initial > total + 0.005 {
+            return Err(anyhow!(
+                "La cuota inicial ({}) no puede superar el total del anticipo ({})",
+                money(initial),
+                money(total)
+            ));
+        }
+        Ok((total, initial, f.values[2].trim().to_string()))
+    }
+
+    /// Dictionary of payment terms as the list modal shows it ("sin condición" first).
+    pub(crate) fn term_list(mut list: Vec<(i64, String, String, i64)>) -> Vec<PayTerm> {
+        list.insert(0, (0, String::new(), "Sin condición".to_string(), 0));
+        list.into_iter().map(|(id, _, label, days)| PayTerm { id, label, days }).collect()
+    }
+
+    /// Terms of a new advance: Enter creates the deposit invoice with that term, Esc returns to the
+    /// form with its values untouched.
+    pub(crate) fn modal_advance_terms(
+        &mut self,
+        k: KeyEvent,
+        form: Form,
+        items: Vec<PayTerm>,
+        sel: usize,
+        total: f64,
+        initial: f64,
+        concept: String,
+    ) -> Option<Modal> {
+        match k.code {
+            KeyCode::Esc => Some(Modal::Form(form)),
+            KeyCode::Enter => {
+                let term = items.get(sel).cloned();
+                match self.create_advance(total, initial, &concept, term.as_ref()) {
+                    Ok(m) => self.info(m),
+                    Err(e) => self.err(e),
+                }
+                None
+            }
+            c => {
+                let sel = Self::move_sel(c, sel, items.len());
+                Some(Modal::AdvanceTerms { form: Box::new(form), items, sel, total, initial, concept })
+            }
+        }
+    }
+
     pub(crate) fn modal_credits(&mut self, k: KeyEvent, items: Vec<Credit>, sel: usize) -> Option<Modal> {
         match k.code {
             KeyCode::Esc => None,
@@ -696,8 +748,9 @@ impl App {
         }
     }
 
-    /// Deposit invoice (type 3) → validate → cash payment → markAsCreditAvailable.
-    fn create_advance(&mut self, total: f64, initial: f64, concept: &str) -> Result<String> {
+    /// Deposit invoice (type 3) → validate → cash payment → markAsCreditAvailable. `term` is the
+    /// payment condition chosen for it (0 = none), so the due date follows it.
+    fn create_advance(&mut self, total: f64, initial: f64, concept: &str, term: Option<&PayTerm>) -> Result<String> {
         let cust = self.customer.clone().ok_or_else(|| anyhow!("Sin cliente"))?;
         let api = self.api.clone().ok_or_else(|| anyhow!("Sin sesión"))?;
         self.drain = true;
@@ -708,7 +761,7 @@ impl App {
         }
         let note = format!("takepos-tui | anticipo | cajero: {}", self.user.name);
         let mut body = Api::invoice_body(cust.id, 3, &self.cfg.terminal, &note, None);
-        body["cond_reglement_id"] = json!(1);
+        body["cond_reglement_id"] = json!(term.map(|t| t.id).unwrap_or(0));
         body["mode_reglement_id"] = json!(m.id);
         let id = api.create_invoice(&body)?;
         let desc = if concept.is_empty() { "Anticipo".to_string() } else { format!("Anticipo - {concept}") };
@@ -725,9 +778,13 @@ impl App {
         api.add_payment_amount(id, m.id, m.bank_id, &reference, initial)
             .map_err(|e| anyhow!("Anticipo {reference} validado pero el cobro de {} falló: {e:#}", money(initial)))?;
         let remain = api.get_invoice(id).map(|v| vf(&v, "remaintopay")).unwrap_or(pending);
+        let when = match term {
+            Some(t) if t.id > 0 => format!(" · condición: {}", t.text()),
+            _ => String::new(),
+        };
         if remain > 0.005 {
             return Ok(format!(
-                "Anticipo {reference} por {} · recibido {} · saldo {}. Al completarlo desde Alt+F5 queda a crédito",
+                "Anticipo {reference} por {} · recibido {} · saldo {}{when}. Al completarlo desde Alt+F5 queda a crédito",
                 money(total),
                 money(initial),
                 money(remain)
@@ -741,7 +798,7 @@ impl App {
                 return Err(anyhow!("Anticipo {reference} cobrado pero no quedó como crédito: {e:#}"));
             }
         }
-        Ok(format!("Anticipo {reference} por {} recibido: ya está disponible (Alt+F6 → Aplicar)", money(total)))
+        Ok(format!("Anticipo {reference} por {} recibido{when}: ya está disponible (Alt+F6 → Aplicar)", money(total)))
     }
 
     // ---------- pending invoices: pay or add a partial payment (Alt+F5) ----------

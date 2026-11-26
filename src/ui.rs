@@ -243,6 +243,13 @@ Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
             *sel,
             86,
         ),
+        Modal::AdvanceTerms { items, sel, .. } => list_modal(
+            f,
+            "Condición de pago del anticipo (Enter crea · Esc vuelve)",
+            items.iter().map(|t| t.text()).collect(),
+            *sel,
+            62,
+        ),
         Modal::Credits { items, sel } => list_modal(
             f,
             "Anticipos / créditos disponibles (Enter aplica)",
@@ -774,6 +781,14 @@ mod tests {
                 Modal::Help,
                 Modal::Menu(2),
                 Modal::AdvanceMenu(1),
+                Modal::AdvanceTerms {
+                    form: Box::new(Form::new(FormKind::NewAdvance, "t", "hint", &[("Monto recibido (cuota inicial)", "4000".into(), true)])),
+                    items: vec![PayTerm { id: 0, label: "Sin condición".into(), days: 0 }, PayTerm { id: 2, label: "30 jours".into(), days: 30 }],
+                    sel: 1,
+                    total: 10000.0,
+                    initial: 4000.0,
+                    concept: "c".into(),
+                },
                 Modal::Results { items, sel: 1 },
                 Modal::Credits { items: vec![Credit { id: 3, amount_ttc: 5000.0, reference: "AC1".into(), description: "d".into() }], sel: 0 },
                 Modal::Drafts { items: vec![Draft { id: 1, reference: "(PROV1)".into(), customer_id: 5, total: 100.0, due_ts: 1792972773 }], sel: 0, kind: DraftKind::CreditSource },

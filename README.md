@@ -129,10 +129,15 @@ thirdparty, so changing the customer removes them. A customer is required, and t
 thirdparty counts: if the terminal brings one, Alt+F6 works without picking a customer first.
 
 Creating one (`Alt+F6` → `2`) asks for the **amount received (initial installment)**, the **total of the
-advance** (empty = the amount received) and an optional concept. The deposit invoice is created for the
-total and only the initial installment is collected; the balance stays pending, shows up in `Alt+F5`
-(`type 3` invoices included) and can be paid later. When the balance is settled the advance is marked
-as available credit (`markAsCreditAvailable`).
+advance** (empty = the amount received) and an optional concept; then it shows the **payment terms**
+(`setup/dictionary/payment_terms`, with *contado* preselected) and `Enter` creates it — `Esc` goes back
+to the form with its values intact. The term travels with the invoice at creation
+(`cond_reglement_id`), so the due date (`date_lim_reglement`) and the badge in `Alt+F5` follow it.
+
+The deposit invoice is created for the total and only the initial installment is collected; the balance
+stays pending, shows up in `Alt+F5` (`type 3` invoices included) and can be paid later, in parts. When
+the balance is settled the advance is marked as available credit (`markAsCreditAvailable`), and `V` in
+its payment screen changes its term, like any open invoice.
 
 ## Cash control
 When the backend is available and no cash control exists for today's date/terminal, the app suggests
