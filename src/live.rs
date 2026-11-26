@@ -205,7 +205,9 @@ fn live_read_all_endpoints() {
     // ----- diccionarios y bancos -----
     report(&mut rows, "GET /setup/dictionary/payment_types", api.payment_types().map(|v| format!("{} formas de pago", v.len())));
     report(&mut rows, "GET /setup/dictionary/payment_terms", api.payment_terms().map(|v| format!("{} condiciones de pago", v.len())));
-    report(&mut rows, "GET /bankaccounts", api.bank_accounts().map(|v| format!("{} cuentas", v.len())));
+    report(&mut rows, format!("GET /takeposext/terminals/{terminal}/bankaccounts"), api.terminal_payments(&terminal).map(|v| {
+        format!("{} métodos con cuenta: {}", v.len(), v.iter().map(|p| format!("{}/{}", p.label, p.bank_label)).collect::<Vec<_>>().join(", "))
+    }));
 
     // ----- backend takeposext -----
     report(&mut rows, "GET /takeposext/terminals", match api.terminals() {

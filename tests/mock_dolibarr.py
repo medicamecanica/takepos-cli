@@ -1,9 +1,15 @@
 import json, re, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-S = {"inv": {}, "next": 100, "line": 500, "pay": [], "log": [], "discseq": 900,
-     "disc": {"5": [{"rowid": "3", "amount_ttc": "5000", "ref": "AC2610-0001", "description": "(DEPOSIT)"},
-                    {"rowid": "8", "amount_ttc": "100000", "ref": "NC-0008", "description": "(CREDIT_NOTE)"}],
-              "7": [{"rowid": "3", "amount_ttc": "5000", "ref": "AC2610-0001", "description": "(DEPOSIT)"}]}}
+def fresh():
+    return {"inv": {}, "next": 100, "line": 500, "pay": [], "log": [], "discseq": 900,
+            "disc": {"5": [{"rowid": "3", "amount_ttc": "5000", "ref": "AC2610-0001", "description": "(DEPOSIT)"},
+                           {"rowid": "8", "amount_ttc": "100000", "ref": "NC-0008", "description": "(CREDIT_NOTE)"}],
+                     "7": [{"rowid": "3", "amount_ttc": "5000", "ref": "AC2610-0001", "description": "(DEPOSIT)"}]}}
+
+
+# One server for the whole suite: each test starts with POST /__reset so the credits and
+# invoices it consumes do not leak into the next one.
+S = fresh()
 
 
 def disc_find(did):
@@ -28,6 +34,10 @@ class H(BaseHTTPRequestHandler):
         b = json.dumps(obj).encode(); self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def handle_any(self, method):
         path = self.path.split("?")[0]; n = int(self.headers.get("Content-Length") or 0); body = json.loads(self.rfile.read(n) or "null") if n else None
+        if path == "/__reset":
+            global S
+            S = fresh(); S["log"] = []
+            return self.reply(200, {"ok": True})
         if path == "/login" and method == "POST":
             ok = body and body.get("login") == "ana" and body.get("password") == "secret" and body.get("reset") == 0
             return self.reply(200, {"success": {"code": 200, "token": "tok", "entity": "1"}}) if ok else self.reply(403, {"error": {"code": 403, "message": "Access denied"}})
@@ -130,7 +140,15 @@ class H(BaseHTTPRequestHandler):
             gross = float(l["subprice"]) * (1 + float(l["tva_tx"]) / 100) * float(l["qty"]); l["remise_percent"] = str(body["amount"] * 100 / gross); total(inv); return self.reply(200, {"line_id": int(m[2])})
         m = re.match(r"/takeposext/invoices/(\d+)/print$", path)
         if m: return self.reply(200, {"printed": True, "printer_name": "EPSON TM", "document": {"filename": "FA.pdf", "base64": "JVBERi0="}})
-        if path == "/setup/dictionary/payment_types": return self.reply(200, [{"id": "4", "code": "LIQ", "label": "Cash"}, {"id": "6", "code": "CB", "label": "Card"}])
+        if path == "/setup/dictionary/payment_types": return self.reply(200, [{"id": "4", "code": "LIQ", "label": "Cash"}, {"id": "6", "code": "CB", "label": "Card"}, {"id": "9", "code": "VIR", "label": "Transfer"}])
+        # Payment types paired with the account that receives them (takeposext endpoint). VIR is not
+        # configured in the terminal (bank_account_id 0), so the app must not offer it.
+        if path == "/takeposext/terminals/1/bankaccounts":
+            return self.reply(200, {"terminal_id": 1, "terminal_name": "Caja 1", "payments": [
+                {"payment_code": "LIQ", "payment_label": "Cash", "payment_type": 2, "bank_account_id": 1, "bank_account_ref": "caja", "bank_account_label": "Caja", "bank_account_type": 2, "configured": True, "exists": True},
+                {"payment_code": "CB", "payment_label": "Card", "payment_type": 2, "bank_account_id": 2, "bank_account_ref": "banco", "bank_account_label": "Banco", "bank_account_type": 1, "configured": True, "exists": True},
+                {"payment_code": "VIR", "payment_label": "Transfer", "payment_type": 2, "bank_account_id": 0, "bank_account_ref": None, "bank_account_label": None, "bank_account_type": None, "configured": False, "exists": None},
+            ], "sumup_bank_account_id": 0, "stripe_reader_id": ""})
         if path == "/bankaccounts": return self.reply(200, [{"id": "1", "label": "Caja"}, {"id": "2", "label": "Banco"}])
         return self.reply(404, {"error": {"message": "unknown " + path}})
     def do_GET(self): self.handle_any("GET")

@@ -78,7 +78,6 @@ fn draw_settings(f: &mut Frame, s: &SettingsForm) {
         "Anticipos: aplicar como  [línea | pago]   (←/→)",
         "Imprimir automáticamente al cobrar   [si | no]   (←/→)",
         "Cliente por defecto (id, opcional)",
-        "Cuenta bancaria/caja (id, opcional)",
         "Almacén para validar (id, opcional)",
     ];
     let area = centered(f.area(), 96, 32);
@@ -417,14 +416,14 @@ fn draw_payment(f: &mut Frame, app: &App, p: &Payment) {
     head.push(Line::from(if p.validated { "Factura validada: ya no se puede editar la venta; los pagos se apilan hasta saldar." } else { "Borrador listo (Esc regresa a la venta)." }));
     f.render_widget(Paragraph::new(head).block(block("Pago (F12)")), rows[0]);
 
-    let items: Vec<ListItem> = p.methods.iter().enumerate().map(|(i, m)| ListItem::new(format!("{}. {}  [{}]", i + 1, m.label, m.code))).collect();
+    let items: Vec<ListItem> = p.methods.iter().enumerate().map(|(i, m)| ListItem::new(format!("{}. {}", i + 1, m.label))).collect();
     let list = List::new(items).block(block("Método de pago")).highlight_style(Style::default().bg(Color::Yellow).fg(Color::Black));
     let mut st = ListState::default();
     st.select(Some(p.sel));
     f.render_stateful_widget(list, rows[1], &mut st);
 
     let method = p.methods.get(p.sel).map(|m| m.label.clone()).unwrap_or_default();
-    let cash = p.methods.get(p.sel).map(|m| m.code.eq_ignore_ascii_case("LIQ")).unwrap_or(false);
+    let cash = p.methods.get(p.sel).map(|m| m.cash).unwrap_or(false);
     let mut body: Vec<Line> = vec![];
     match p.stage {
         PayStage::Choose => body.push(Line::from(if due <= 0.005 { "Los anticipos cubren el saldo: Enter para completar" } else { "Enter selecciona el método y pasa al monto" })),
@@ -743,7 +742,7 @@ mod tests {
                 render(&app, w, h);
             }
             app.modal = Modal::None;
-            let methods = vec![PayMethod { id: 4, code: "LIQ".into(), label: "Cash".into(), bank_id: 1, bank_label: "Caja".into() }];
+            let methods = vec![PayMethod { id: 4, label: "Cash/Caja".into(), bank_id: 1, bank_label: "Caja".into(), cash: true }];
             app.screen = Screen::Payment(Payment { invoice_id: 1, total: 100.0, credits: 20.0, remain: 100.0, methods, sel: 0, stage: PayStage::Amount, tender: "50".into(), reference: String::new(), validated: false, from_sale: true, made: vec![("Cash".into(), 30.0)], note: Some("n".into()), error: Some("e".into()), socid: 5, customer: "Cliente 5".into(), credit: 100000.0, terms: vec![PayTerm { id: 0, label: "Sin condición".into(), days: 0 }, PayTerm { id: 2, label: "30 jours".into(), days: 30 }], term_sel: 1, discounts: vec![Credit { id: 8, amount_ttc: 100000.0, reference: "NC-0008".into(), description: "(CREDIT_NOTE)".into() }], disc_sel: 0, disc_amount: "10000.00".into(), disc_pick: None });
             render(&app, w, h);
             for st in [PayStage::Choose, PayStage::ConfirmFull, PayStage::ConfirmLeave, PayStage::NoPayTerms, PayStage::NoPayConfirm, PayStage::DiscountPick, PayStage::DiscountAmount] {

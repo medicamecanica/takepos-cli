@@ -25,7 +25,7 @@ Terminal (ratatui) point of sale for Dolibarr v21+, keyboard-first, on top of th
   (Alt+O → Configuración); anyone else gets a message. The first run (no config file) opens the settings
   once so the server can be defined.
 - Settings: base URL, entity, terminal number, decimal precision, discount rounding step (default 100),
-  advances mode (`line` | `payment`), auto print, optional default customer / bank account / warehouse.
+  advances mode (`line` | `payment`), auto print, optional default customer / warehouse.
 - **Ctrl+T "Probar servidor"**: with a session it calls `/status` using that session and reports whether
   `takeposext` is installed. Without a session (first run) Dolibarr answers 401/403 because no token is
   supplied; that still proves the server and API path are reachable and is reported as such.
@@ -51,6 +51,11 @@ Terminal (ratatui) point of sale for Dolibarr v21+, keyboard-first, on top of th
 Alt+Fn is swallowed by some terminals: everything is also in the Alt+O menu.
 
 ## Payments
+- The methods and the account each one pays into come from the terminal
+  (`GET /takeposext/terminals/{id}/bankaccounts`): they are listed as `payment_label/bank_account_label`
+  and only the ones the terminal has paired with an account are offered. Nothing is fixed in the
+  configuration, so a transfer can never fall back to the cash desk (Dolibarr rejects that with
+  "a cash desk only takes cash"): fix the pairing in TakePOS → Terminal and log in again.
 - Pick a method, then type the amount received. Less than the balance is a **partial payment** (abono): it
   is registered, the balance drops and you stay on the payment screen to add another one, with the same or
   another method (cash, card, transfer...). Payments stack until the balance is 0.

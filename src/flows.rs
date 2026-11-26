@@ -540,7 +540,7 @@ impl App {
         let total = d.total();
         let outcome: Result<String> = if d.refund {
             self.pay_setup(&api).and_then(|ms| {
-                let m = ms.iter().find(|m| m.code.eq_ignore_ascii_case("LIQ")).or(ms.first()).ok_or_else(|| anyhow!("sin métodos de pago"))?;
+                let m = ms.iter().find(|m| m.cash).or(ms.first()).ok_or_else(|| anyhow!("sin métodos de pago"))?;
                 if m.bank_id <= 0 {
                     return Err(anyhow!("el método {} no tiene cuenta bancaria", m.label));
                 }
@@ -658,7 +658,7 @@ impl App {
         let api = self.api.clone().ok_or_else(|| anyhow!("Sin sesión"))?;
         self.drain = true;
         let methods = self.pay_setup(&api)?;
-        let m = methods.iter().find(|m| m.code.eq_ignore_ascii_case("LIQ")).or(methods.first()).ok_or_else(|| anyhow!("sin métodos de pago"))?.clone();
+        let m = methods.iter().find(|m| m.cash).or(methods.first()).ok_or_else(|| anyhow!("sin métodos de pago"))?.clone();
         if m.bank_id <= 0 {
             return Err(anyhow!("El método {} no tiene cuenta bancaria", m.label));
         }

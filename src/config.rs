@@ -33,8 +33,9 @@ pub struct Config {
     /// Print the receipt automatically when a sale is completed.
     pub auto_print: bool,
     /// Optional overrides used when the backend module cannot provide terminal settings.
+    /// The bank/cash account is not here on purpose: each payment method takes the account the
+    /// terminal pairs it with (GET /takeposext/terminals/{id}/bankaccounts).
     pub default_customer_id: Option<i64>,
-    pub default_bank_account_id: Option<i64>,
     pub default_warehouse_id: Option<i64>,
 }
 
@@ -49,7 +50,6 @@ impl Default for Config {
             advance_mode: AdvanceMode::Line,
             auto_print: true,
             default_customer_id: None,
-            default_bank_account_id: None,
             default_warehouse_id: None,
         }
     }

@@ -244,6 +244,17 @@ impl Credit {
     }
 }
 
+/// A payment type of the terminal already paired with the bank/cash account it pays into.
+#[derive(Clone, Debug)]
+pub struct TerminalPayment {
+    pub code: String,
+    pub label: String,
+    pub bank_id: i64,
+    pub bank_label: String,
+    /// Cash desk: the only kind of account that accepts more than the balance (change).
+    pub cash: bool,
+}
+
 /// The two halves of a fixed-amount credit after asking the backend to split it.
 #[derive(Clone, Debug)]
 pub struct SplitDiscount {
@@ -560,9 +571,33 @@ impl Api {
             .collect())
     }
 
-    pub fn bank_accounts(&self) -> Result<Vec<(i64, String)>> {
-        let q = [("limit", "50".to_string())];
-        Ok(self.list("/bankaccounts", &q)?.iter().map(|b| (vi(b, "id"), vs(b, "label"))).collect())
+    /// Payment methods the terminal can actually charge. The backend pairs every payment type
+    /// with the bank/cash account that receives the money and leaves `bank_account_id` = 0 for the
+    /// ones without one; those are dropped here because Dolibarr refuses them (a cash desk only
+    /// takes cash, so sending a transfer to the till is an error).
+    pub fn terminal_payments(&self, terminal: &str) -> Result<Vec<TerminalPayment>> {
+        let v = self.call(Method::GET, &format!("/takeposext/terminals/{terminal}/bankaccounts"), &[], None)?;
+        let v = v.ok_or_else(|| anyhow!("El módulo takeposext no responde las cuentas del terminal {terminal}"))?;
+        let items = v.get("payments").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+        Ok(items
+            .iter()
+            .filter_map(|p| {
+                let bank_id = vi(p, "bank_account_id");
+                let code = vs(p, "payment_code");
+                if bank_id <= 0 || code.is_empty() {
+                    return None;
+                }
+                Some(TerminalPayment {
+                    // llx_bank_account.courant: 2 = cash desk. LIQ is Dolibarr's own cash code and
+                    // covers installs that leave the account type at its default.
+                    cash: vi(p, "bank_account_type") == 2 || code.eq_ignore_ascii_case("LIQ"),
+                    label: vs(p, "payment_label"),
+                    bank_label: vs(p, "bank_account_label"),
+                    code,
+                    bank_id,
+                })
+            })
+            .collect())
     }
 
     /// POST /invoices/{id}/payments pays the whole REMAINING amount (negative for credit notes).

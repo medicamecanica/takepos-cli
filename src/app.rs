@@ -34,12 +34,15 @@ pub enum Focus {
 
 #[derive(Clone)]
 pub struct PayMethod {
+    /// Dolibarr payment type id (`paymentid` of the payment calls).
     pub id: i64,
-    pub code: String,
+    /// `payment_label/bank_account_label`, as the terminal pairs them.
     pub label: String,
-    /// Bank/cash account for this method (terminal bank_accounts[code] from takeposext).
+    /// Bank/cash account that receives the money for this method (never a default one).
     pub bank_id: i64,
     pub bank_label: String,
+    /// Cash desk: it may take more than the balance and give change.
+    pub cash: bool,
 }
 
 /// Terminal settings served by the `takeposext` backend (mirrors TakePOS constants).
@@ -52,7 +55,6 @@ pub struct TerminalConf {
     pub qty_in_stock: bool,
     pub forbid_default_customer: bool,
     pub group_same: bool,
-    pub banks: Vec<(String, i64)>,
 }
 
 impl Default for TerminalConf {
@@ -65,7 +67,6 @@ impl Default for TerminalConf {
             qty_in_stock: false,
             forbid_default_customer: false,
             group_same: true,
-            banks: vec![],
         }
     }
 }
@@ -89,11 +90,6 @@ impl TerminalConf {
                 _ => def,
             }
         };
-        let banks = t
-            .get("bank_accounts")
-            .and_then(|b| b.as_object())
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), num_of(v) as i64)).filter(|(_, id)| *id > 0).collect())
-            .unwrap_or_default();
         TerminalConf {
             name: vs(t, "name"),
             thirdparty: opt("thirdparty_id"),
@@ -102,7 +98,6 @@ impl TerminalConf {
             qty_in_stock: flag("qty_in_stock", false),
             forbid_default_customer: flag("forbid_sales_to_default_customer", false),
             group_same: flag("group_same_product", true),
-            banks,
         }
     }
 }
@@ -493,7 +488,6 @@ impl SettingsForm {
                 if cfg.advance_mode == AdvanceMode::Line { "line".into() } else { "payment".into() },
                 if cfg.auto_print { "si".into() } else { "no".into() },
                 opt(cfg.default_customer_id),
-                opt(cfg.default_bank_account_id),
                 opt(cfg.default_warehouse_id),
             ],
             idx: 0,
@@ -532,8 +526,7 @@ impl SettingsForm {
             advance_mode: if self.fields[5] == "payment" { AdvanceMode::Payment } else { AdvanceMode::Line },
             auto_print: self.fields[6] == "si",
             default_customer_id: opt(&self.fields[7])?,
-            default_bank_account_id: opt(&self.fields[8])?,
-            default_warehouse_id: opt(&self.fields[9])?,
+            default_warehouse_id: opt(&self.fields[8])?,
         })
     }
 }
@@ -1700,25 +1693,35 @@ impl App {
         });
     }
 
+    /// Payment methods of this terminal, each one with the account the backend pairs it with.
+    /// Nothing is fixed in the configuration: change the pairing in TakePOS and the next login
+    /// picks it up. Methods without an account are not offered (Dolibarr would reject them).
     pub(crate) fn pay_setup(&mut self, api: &Api) -> Result<Vec<PayMethod>> {
         if let Some(c) = &self.pay_cache {
             return Ok(c.clone());
         }
-        let types = api.payment_types()?;
-        if types.is_empty() {
-            return Err(anyhow!("No hay métodos de pago activos en el servidor"));
+        let accounts = api.terminal_payments(&self.cfg.terminal)?;
+        if accounts.is_empty() {
+            return Err(anyhow!(
+                "El terminal {} no tiene métodos de pago con caja/cuenta configurada: asígnelos al terminal en TakePOS",
+                self.cfg.terminal
+            ));
         }
-        let banks = api.bank_accounts()?;
+        // `paymentid` of the payment calls is the id of the Dolibarr payment dictionary, which the
+        // terminal endpoint does not carry: it is looked up by code.
+        let ids = api.payment_types()?;
         let mut out = vec![];
-        for (id, code, label) in types {
-            let from_terminal = self.tp.banks.iter().find(|(c, _)| *c == code).map(|(_, b)| *b);
-            let bank_id = from_terminal.or(self.cfg.default_bank_account_id).or(banks.first().map(|b| b.0)).unwrap_or(0);
-            let bank_label = banks
-                .iter()
-                .find(|b| b.0 == bank_id)
-                .map(|b| b.1.clone())
-                .unwrap_or_else(|| if bank_id > 0 { format!("#{bank_id}") } else { "—".to_string() });
-            out.push(PayMethod { id, code, label, bank_id, bank_label });
+        let mut unknown = vec![];
+        for a in accounts {
+            let Some((id, _, _)) = ids.iter().find(|(_, c, _)| c.eq_ignore_ascii_case(&a.code)) else {
+                unknown.push(a.code.clone());
+                continue;
+            };
+            let label = if a.bank_label.is_empty() { a.label.clone() } else { format!("{}/{}", a.label, a.bank_label) };
+            out.push(PayMethod { id: *id, label, bank_id: a.bank_id, bank_label: a.bank_label, cash: a.cash });
+        }
+        if out.is_empty() {
+            return Err(anyhow!("Los métodos del terminal ({}) no están en el diccionario de pagos de Dolibarr", unknown.join(", ")));
         }
         self.pay_cache = Some(out.clone());
         Ok(out)
@@ -1733,7 +1736,7 @@ impl App {
             }
         };
         let mut done: Option<Done> = None;
-        let cash = p.methods.get(p.sel).map(|m| m.code.eq_ignore_ascii_case("LIQ")).unwrap_or(false);
+        let cash = p.methods.get(p.sel).map(|m| m.cash).unwrap_or(false);
         match p.stage {
             PayStage::Choose => match k.code {
                 KeyCode::Up => p.sel = p.sel.saturating_sub(1),
@@ -1966,7 +1969,7 @@ impl App {
         p.note = None;
         let (mid, mlabel, bank_id, is_cash) = {
             let m = &p.methods[p.sel];
-            (m.id, m.label.clone(), m.bank_id, m.code.eq_ignore_ascii_case("LIQ"))
+            (m.id, m.label.clone(), m.bank_id, m.cash)
         };
         // Checked BEFORE validating: a validated invoice can no longer be edited or deleted.
         if amount > 0.005 && bank_id <= 0 {
@@ -2352,7 +2355,6 @@ mod tests {
         assert_eq!(c.thirdparty, Some(12));
         assert_eq!(c.warehouse, Some(3));
         assert!(!c.group_same && c.qty_in_stock && c.forbid_default_customer);
-        assert_eq!(c.banks.len(), 2);
     }
 
     #[test]
@@ -2373,6 +2375,14 @@ mod e2e {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use crate::config::AdvanceMode;
 
+    /// Fresh mock state for this test: the suite shares one mock server, so the credits and
+    /// invoices one test spends must not leak into the next one.
+    fn mock() -> Option<String> {
+        let url = std::env::var("TAKEPOS_MOCK").ok()?;
+        reqwest::blocking::Client::new().post(format!("{url}/__reset")).send().ok()?;
+        Some(url)
+    }
+
     fn key(app: &mut App, c: KeyCode) {
         app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
     }
@@ -2391,7 +2401,7 @@ mod e2e {
 
     #[test]
     fn sale_with_monetary_discount_card_payment_and_print() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, ..Config::default() };
         set_decimals(0);
@@ -2433,13 +2443,15 @@ mod e2e {
         let Screen::Payment(p) = &app.screen else { panic!("expected payment screen, status {:?}", app.status) };
         assert_eq!(p.total, 21800.0, "server total after exact monetary discount");
         assert!(p.error.is_none(), "{:?}", p.error);
+        // LIQ and CB come configured by the terminal; VIR (bank_account_id 0) must not be offered.
         assert_eq!(p.methods.len(), 2);
-        assert_eq!(p.methods[1].bank_id, 2, "card uses the terminal's CB bank account");
+        assert_eq!(p.methods[0].label, "Cash/Caja");
+        assert_eq!(p.methods[1].bank_id, 2, "card takes the account the terminal pairs with CB");
 
         pay_full(&mut app);
         let Screen::Done(d) = &app.screen else { panic!("expected done screen, status {:?}", app.status) };
         assert!(d.reference.starts_with("FA2610"), "{}", d.reference);
-        assert_eq!(d.method, "Card");
+        assert_eq!(d.method, "Card/Banco", "el método muestra pago/cuenta");
         assert!(d.print_msg.as_deref().unwrap_or("").contains("EPSON"), "{:?}", d.print_msg);
         assert!(d.doc.is_some());
         assert!(app.lines.is_empty() && app.draft_id.is_none());
@@ -2447,7 +2459,7 @@ mod e2e {
 
     #[test]
     fn advance_as_line_reduces_total_and_stock_is_checked() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, ..Config::default() };
         set_decimals(0);
@@ -2479,7 +2491,7 @@ mod e2e {
 
     #[test]
     fn credit_note_refund_and_credit_modes() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, ..Config::default() };
         set_decimals(0);
@@ -2513,7 +2525,7 @@ mod e2e {
 
     #[test]
     fn payment_validates_without_collection_and_applies_a_partial_credit() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, advance_mode: AdvanceMode::Payment, ..Config::default() };
         set_decimals(0);
@@ -2616,7 +2628,7 @@ mod e2e {
 
     #[test]
     fn advances_accept_the_terminals_default_thirdparty() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, ..Config::default() };
         set_decimals(0);
@@ -2633,7 +2645,7 @@ mod e2e {
 
     #[test]
     fn advance_as_payment_is_consumed_after_validation() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, advance_mode: AdvanceMode::Payment, ..Config::default() };
         set_decimals(0);
@@ -2656,7 +2668,7 @@ mod e2e {
 
     #[test]
     fn password_login_gets_a_token_and_wrong_password_is_rejected() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, ..Config::default() };
         let err = app.login_with_password("ana", "bad").unwrap_err();
@@ -2674,7 +2686,7 @@ mod e2e {
 
     #[test]
     fn settings_server_test_works_with_and_without_a_session() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, ..Config::default() };
         // no session: the mock answers 401 (token not provided) -> reachable, not an error
@@ -2694,7 +2706,7 @@ mod e2e {
 
     #[test]
     fn partial_payments_stack_then_a_pending_invoice_is_paid_with_cash_change() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, ..Config::default() };
         set_decimals(0);
@@ -2748,7 +2760,7 @@ mod e2e {
         let Screen::Done(d) = &app.screen else { panic!("{:?}", app.status) };
         assert_eq!(d.tendered, Some(10000.0));
         assert_eq!(d.change, 3100.0);
-        assert_eq!(d.method, "Cash");
+        assert_eq!(d.method, "Cash/Caja");
         // paid invoices no longer show up as pending
         key(&mut app, KeyCode::Enter);
         app.on_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::ALT));
@@ -2758,7 +2770,7 @@ mod e2e {
 
     #[test]
     fn two_partial_payments_in_one_screen_complete_the_invoice() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, ..Config::default() };
         set_decimals(0);
@@ -2780,7 +2792,7 @@ mod e2e {
 
     #[test]
     fn search_an_invoice_by_reference_open_it_and_pay_the_balance() {
-        let Ok(url) = std::env::var("TAKEPOS_MOCK") else { return };
+        let Some(url) = mock() else { return };
         let mut app = App::new();
         app.cfg = Config { base_url: url, decimals: 0, ..Config::default() };
         set_decimals(0);
