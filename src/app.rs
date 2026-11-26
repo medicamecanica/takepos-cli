@@ -182,6 +182,8 @@ pub struct Payment {
     pub refund: bool,
     /// Payment terms of the invoice being paid (`cond_reglement_doc`).
     pub condition: String,
+    /// `cond_reglement_id` the invoice already has; 0 = none. A draft with one skips the term list.
+    pub term_id: i64,
     /// `date_lim_reglement` of the invoice; 0 = none.
     pub due_ts: i64,
     /// Dolibarr invoice type: 0 standard, 2 credit note, 3 deposit (an advance).
@@ -221,6 +223,8 @@ pub struct Done {
     pub method: String,
     /// true = the money went out (refund of a credit note).
     pub refund: bool,
+    /// Balance left to collect: set when the invoice is validated without payment (deferred).
+    pub pending: Option<f64>,
     pub print_msg: Option<String>,
     /// (filename, base64) returned by the print endpoint.
     pub doc: Option<(String, String)>,
@@ -1706,10 +1710,11 @@ impl App {
             Ok(id) => id,
             Err(e) => return self.err(e),
         };
-        let server_total = match api.get_invoice(id) {
-            Ok(v) => vf(&v, "total_ttc"),
+        let inv = match api.get_invoice(id) {
+            Ok(v) => v,
             Err(e) => return self.err(e),
         };
+        let server_total = vf(&inv, "total_ttc");
         let methods = match self.pay_setup(&api) {
             Ok(x) => x,
             Err(e) => return self.err(e),
@@ -1746,8 +1751,9 @@ impl App {
             disc_amount: String::new(),
             disc_pick: None,
             refund: false,
-            condition: String::new(),
-            due_ts: 0,
+            condition: invoice_terms(&inv),
+            term_id: vi(&inv, "cond_reglement_id"),
+            due_ts: invoice_due_ts(&inv),
             kind: 0,
         });
     }
@@ -1807,22 +1813,31 @@ impl App {
                     }
                 }
                 KeyCode::Char('v') | KeyCode::Char('V') => {
-                    // Validate without collecting anything, optionally with a payment term.
+                    // Validate without collecting anything (draft) or only fix the payment term (the
+                    // invoice is already validated): both need the dictionary of payment terms.
                     p.note = None;
                     p.error = None;
-                    if p.terms.is_empty() {
-                        match self.api().map(|api| api.payment_terms()) {
-                            Some(Ok(mut list)) => {
-                                list.insert(0, (0, String::new(), "Sin condición".to_string(), 0));
-                                p.terms = list.into_iter().map(|(id, _, label, days)| PayTerm { id, label, days }).collect();
+                    if p.refund {
+                        p.error = Some("La nota crédito ya está validada: solo se reembolsa (D aplica un crédito)".into());
+                    } else {
+                        if p.terms.is_empty() {
+                            match self.api().map(|api| api.payment_terms()) {
+                                Some(Ok(mut list)) => {
+                                    list.insert(0, (0, String::new(), "Sin condición".to_string(), 0));
+                                    p.terms = list.into_iter().map(|(id, _, label, days)| PayTerm { id, label, days }).collect();
+                                }
+                                Some(Err(e)) => p.error = Some(format!("{e:#}")),
+                                None => p.error = Some("Sin sesión: vuelva a iniciar sesión".into()),
                             }
-                            Some(Err(e)) => p.error = Some(format!("{e:#}")),
-                            None => return,
                         }
-                    }
-                    if p.error.is_none() {
-                        p.term_sel = 0;
-                        p.stage = PayStage::NoPayTerms;
+                        if p.error.is_none() {
+                            // The invoice may already carry the term of the thirdparty: preselect it,
+                            // and a draft then only asks to confirm. A validated invoice always opens
+                            // the list, because there the point is to change it.
+                            let current = if p.term_id > 0 { p.terms.iter().position(|t| t.id == p.term_id) } else { None };
+                            p.term_sel = current.unwrap_or(0);
+                            p.stage = if p.validated || current.is_none() { PayStage::NoPayTerms } else { PayStage::NoPayConfirm };
+                        }
                     }
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') => {
@@ -2139,6 +2154,7 @@ impl App {
                 _ => "Varios métodos".to_string(),
             },
             refund,
+            pending: None,
             print_msg: None,
             doc: None,
         })
@@ -2153,8 +2169,10 @@ impl App {
     }
 
     /// Validates the invoice without collecting anything and, when a term is chosen, sets it on the
-    /// invoice (`cond_reglement_id`). The invoice is left pending so it can be paid later (Alt+F5).
-    /// Returns true when the payment screen is finished (it sets the screen and the message itself).
+    /// invoice (`cond_reglement_id`). The invoice is left pending so it can be paid later (Alt+F5) and
+    /// the app goes to the done screen, which keeps the print option (P). On an invoice that is
+    /// already validated only the term changes: nothing is validated again.
+    /// Returns true when the payment screen is finished (it sets the screen itself).
     fn pay_without_payment(&mut self, p: &mut Payment) -> bool {
         let Some(api) = self.api() else { return false };
         self.drain = true;
@@ -2175,8 +2193,15 @@ impl App {
         let mut when = String::new();
         if term_id > 0 {
             match api.set_payment_terms(p.invoice_id, term_id) {
-                Ok(()) => when = format!(" — condición: {}", term.as_ref().map(|t| t.text()).unwrap_or_default()),
-                // The invoice is already validated: say so instead of pretending nothing happened.
+                Ok(()) => {
+                    p.term_id = term_id;
+                    when = format!(" — condición: {}", term.as_ref().map(|t| t.text()).unwrap_or_default());
+                    // The due date moves with the term: read it back so the screen and the lists agree.
+                    if let Ok(v) = api.get_invoice(p.invoice_id) {
+                        p.condition = invoice_terms(&v);
+                        p.due_ts = invoice_due_ts(&v);
+                    }
+                }
                 Err(e) => p.error = Some(format!("Factura validada, pero no se pudo fijar la condición de pago: {e:#}")),
             }
         }
@@ -2186,12 +2211,28 @@ impl App {
         if p.error.is_some() {
             return false;
         }
-        let msg = format!("Factura {} validada sin pago{}: saldo {} pendiente (Alt+F5 para cobrar)", p.reference, when, money(p.due()));
+        // Same done screen as a payment, so the ticket can be printed (P) or saved (G).
+        let pending = p.due();
+        let reference = if p.reference.is_empty() { format!("#{}", p.invoice_id) } else { p.reference.clone() };
+        let mut d = Done {
+            invoice_id: p.invoice_id,
+            reference,
+            total: p.total,
+            tendered: None,
+            change: 0.0,
+            method: format!("Sin cobro{when}"),
+            refund: false,
+            pending: Some(pending),
+            print_msg: None,
+            doc: None,
+        };
         if p.from_sale {
             self.reset_sale();
         }
-        self.screen = Screen::Sale;
-        self.info(msg);
+        if self.cfg.auto_print && self.backend {
+            self.do_print(&mut d);
+        }
+        self.screen = Screen::Done(d);
         true
     }
 
@@ -2639,10 +2680,17 @@ mod e2e {
         key(&mut app, KeyCode::Char('v'));
         {
             let Screen::Payment(p) = &app.screen else { panic!("{:?}", app.status) };
-            assert!(matches!(p.stage, PayStage::NoPayTerms));
+            // El borrador ya trae la condición del tercero: se salta la lista y solo confirma.
+            assert!(matches!(p.stage, PayStage::NoPayConfirm), "{:?}", p.stage);
             assert_eq!(p.terms.len(), 3, "sin condición + las dos del diccionario");
+            assert_eq!(p.terms[p.term_sel].id, 1, "preseleccionada la condición de la factura");
         }
-        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Esc); // Esc desde la confirmación: cambiar la condición
+        {
+            let Screen::Payment(p) = &app.screen else { panic!("{:?}", app.status) };
+            assert!(matches!(p.stage, PayStage::NoPayTerms));
+            assert_eq!(p.term_sel, 1, "la condición de la factura sigue marcada");
+        }
         key(&mut app, KeyCode::Down); // 30D
         key(&mut app, KeyCode::Enter);
         {
@@ -2650,9 +2698,14 @@ mod e2e {
             assert!(matches!(p.stage, PayStage::NoPayConfirm));
         }
         key(&mut app, KeyCode::Char('s'));
+        {
+            // El diálogo de la validación sin pago trae la opción de imprimir (P / G).
+            let Screen::Done(d) = &app.screen else { panic!("{:?}", app.status) };
+            assert_eq!(d.pending, Some(11900.0), "queda pendiente de pago");
+            assert!(d.method.contains("30 jours"), "la condición elegida: {}", d.method);
+        }
+        key(&mut app, KeyCode::Enter); // nueva venta
         assert!(matches!(app.screen, Screen::Sale), "{:?}", app.status);
-        let msg = app.status.clone().unwrap().0;
-        assert!(msg.contains("validada sin pago") && msg.contains("30"), "{msg}");
 
         // D: apply 10000 of the 100000 credit (split first, the rest stays available)
         typ(&mut app, "7701");
@@ -2727,6 +2780,64 @@ mod e2e {
             assert_eq!(p.due(), 1900.0);
             assert!(p.note.as_deref().unwrap_or("").contains("línea negativa"), "{:?}", p.note);
         }
+    }
+
+    #[test]
+    fn an_open_invoice_is_not_validated_again_and_only_changes_the_term() {
+        let Some(url) = mock() else { return };
+        let mut app = App::new();
+        app.cfg = Config { base_url: url.clone(), decimals: 0, ..Config::default() };
+        set_decimals(0);
+        app.start_session("tok").expect("login");
+
+        // Una venta validada sin cobrar: queda pendiente con su condición de pago
+        typ(&mut app, "7701");
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::F(12));
+        key(&mut app, KeyCode::Char('v'));
+        {
+            let Screen::Payment(p) = &app.screen else { panic!("{:?}", app.status) };
+            assert!(matches!(p.stage, PayStage::NoPayConfirm), "{:?}", p.stage);
+        }
+        key(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.screen, Screen::Done(_)), "{:?}", app.status);
+        key(&mut app, KeyCode::Enter);
+
+        // Alt+F5: la factura ya validada se abre en la pantalla de cobro
+        app.on_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::ALT));
+        assert!(matches!(app.modal, Modal::Drafts { kind: DraftKind::Pending, .. }), "{:?}", app.status);
+        key(&mut app, KeyCode::Enter);
+        {
+            let Screen::Payment(p) = &app.screen else { panic!("{:?}", app.status) };
+            assert!(p.validated, "ya está validada y empezada a pagar");
+            assert_eq!(p.term_id, 1, "condición que trae la factura");
+            assert_eq!(p.condition, "Due Upon Receipt");
+        }
+        // V ya no valida: solo ofrece cambiar la condición (no aparece "validar sin pago")
+        key(&mut app, KeyCode::Char('v'));
+        {
+            let Screen::Payment(p) = &app.screen else { panic!("{:?}", app.status) };
+            assert!(matches!(p.stage, PayStage::NoPayTerms), "aquí la lista es para cambiarla");
+            assert_eq!(p.term_sel, 1, "marcada la que ya tiene");
+        }
+        key(&mut app, KeyCode::Down); // 30 jours
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Char('s'));
+        {
+            let Screen::Done(d) = &app.screen else { panic!("{:?}", app.status) };
+            assert_eq!(d.pending, Some(11900.0), "sigue pendiente: no se cobró nada");
+            assert!(d.method.contains("30 jours"), "{}", d.method);
+        }
+
+        // Un solo validate en todo el ciclo: la segunda vez no se vuelve a validar
+        let log = reqwest::blocking::Client::new()
+            .get(format!("{url}/__log"))
+            .header("DOLAPIKEY", "tok")
+            .send()
+            .and_then(|r| r.text())
+            .unwrap_or_default();
+        assert_eq!(log.matches("/validate").count(), 1, "{log}");
+        assert!(log.contains("/paymentterms"), "se fijó la condición: {log}");
     }
 
     #[test]

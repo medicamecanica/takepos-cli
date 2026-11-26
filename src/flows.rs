@@ -811,6 +811,7 @@ impl App {
             disc_pick: None,
             refund: false,
             condition: invoice_terms(&inv),
+            term_id: vi(&inv, "cond_reglement_id"),
             due_ts: invoice_due_ts(&inv),
             kind: vi(&inv, "type"),
         });
@@ -864,6 +865,7 @@ impl App {
             disc_pick: None,
             refund: true,
             condition: invoice_terms(&inv),
+            term_id: vi(&inv, "cond_reglement_id"),
             due_ts: invoice_due_ts(&inv),
             kind: vi(&inv, "type"),
         });
@@ -1086,6 +1088,7 @@ impl App {
                             tendered: None,
                             change: 0.0,
                             method: String::new(),
+                            pending: None,
                             print_msg: None,
                             doc: Some((vs(doc, "filename"), vs(doc, "base64"))),
                         };

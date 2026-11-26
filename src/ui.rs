@@ -472,7 +472,12 @@ fn draw_payment(f: &mut Frame, app: &App, p: &Payment) {
             body.push(Line::from("Podrá abonar desde Alt+O → Facturas pendientes (Alt+F5).   [S] Sí    [Esc/N] No"));
         }
         PayStage::NoPayTerms => {
-            body.push(Line::from(Span::styled("Validar sin cobrar: elija la condición de pago", Style::default().add_modifier(Modifier::BOLD))));
+            let title = if p.validated {
+                "Condición de pago de la factura (ya está validada)"
+            } else {
+                "Validar sin cobrar: elija la condición de pago"
+            };
+            body.push(Line::from(Span::styled(title, Style::default().add_modifier(Modifier::BOLD))));
             let first = p.term_sel.saturating_sub(2);
             for (i, t) in p.terms.iter().enumerate().skip(first).take(4) {
                 let mark = if i == p.term_sel { "▶" } else { " " };
@@ -481,13 +486,14 @@ fn draw_payment(f: &mut Frame, app: &App, p: &Payment) {
             body.push(Line::from("↑↓/1-9 elige · Enter confirma · Esc vuelve"));
         }
         PayStage::NoPayConfirm => {
-            body.push(Line::from(Span::styled(format!("¿Validar {} sin cobrar {}?", p.reference, money(due)), Style::default().add_modifier(Modifier::BOLD))));
+            let what = if p.validated { format!("¿Fijar la condición de pago de {}?", p.reference) } else { format!("¿Validar {} sin cobrar {}?", p.reference, money(due)) };
+            body.push(Line::from(Span::styled(what, Style::default().add_modifier(Modifier::BOLD))));
             body.push(Line::from(format!(
                 "Condición: {}",
                 p.terms.get(p.term_sel).map(|t| t.text()).unwrap_or_else(|| "sin condición".to_string())
             )));
-            body.push(Line::from("Queda pendiente de pago: se cobra luego con Alt+F5."));
-            body.push(Line::from("[S] Sí    [Esc/N] No"));
+            body.push(Line::from(format!("Saldo {} pendiente: se cobra aquí o desde Alt+F5.", money(due))));
+            body.push(Line::from("[S] Sí    [Esc/N] No, elegir otra condición"));
         }
         PayStage::DiscountPick => {
             body.push(Line::from(Span::styled(format!("Descuentos de {} ({})", p.customer, money(p.credit)), Style::default().add_modifier(Modifier::BOLD))));
@@ -519,16 +525,29 @@ fn draw_payment(f: &mut Frame, app: &App, p: &Payment) {
         body.push(Line::from(Span::styled(e.clone(), Style::default().fg(Color::Red))));
     }
     f.render_widget(Paragraph::new(body).block(block("Monto")).wrap(Wrap { trim: true }), rows[2]);
-    shortcuts(f, rows[3], " ↑↓/1-9 Método  Enter Confirmar  V validar sin pago  D descuento  Esc Atrás  Ctrl+Q Salir");
+    let v_hint = if p.refund { "" } else if p.validated { "  V condición de pago" } else { "  V validar sin pago" };
+    shortcuts(f, rows[3], &format!(" ↑↓/1-9 Método  Enter Confirmar{v_hint}  D descuento  Esc Atrás  Ctrl+Q Salir"));
 }
 
 fn draw_done(f: &mut Frame, d: &Done) {
-    let area = centered(f.area(), 70, 13);
+    let area = centered(f.area(), 70, if d.pending.is_some() { 14 } else { 13 });
     f.render_widget(Clear, area);
     let mut lines = vec![
         Line::from(Span::styled(
-            if d.refund { "REEMBOLSO REGISTRADO" } else { "VENTA COMPLETADA" },
-            Style::default().add_modifier(Modifier::BOLD).fg(if d.refund { Color::Yellow } else { Color::Green }),
+            if d.refund {
+                "REEMBOLSO REGISTRADO"
+            } else if d.pending.is_some() {
+                "FACTURA VALIDADA — SALDO PENDIENTE"
+            } else {
+                "VENTA COMPLETADA"
+            },
+            Style::default().add_modifier(Modifier::BOLD).fg(if d.refund {
+                Color::Yellow
+            } else if d.pending.is_some() {
+                Color::Cyan
+            } else {
+                Color::Green
+            }),
         )),
         Line::from(""),
         Line::from(format!("Factura: {}", d.reference)),
@@ -537,6 +556,12 @@ fn draw_done(f: &mut Frame, d: &Done) {
     ];
     if let Some(t) = d.tendered {
         lines.push(Line::from(format!("Recibido: {}   Cambio: {}", money(t), money(d.change))));
+    }
+    if let Some(bal) = d.pending {
+        lines.push(Line::from(Span::styled(
+            format!("Saldo pendiente: {} — se cobra con Alt+F5", money(bal)),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )));
     }
     if let Some(m) = &d.print_msg {
         lines.push(Line::from(""));
@@ -789,7 +814,7 @@ mod tests {
             }
             app.modal = Modal::None;
             let methods = vec![PayMethod { id: 4, label: "Cash/Caja".into(), bank_id: 1, bank_label: "Caja".into(), cash: true }];
-            app.screen = Screen::Payment(Payment { invoice_id: 1, total: 100.0, credits: 20.0, remain: 100.0, methods, sel: 0, stage: PayStage::Amount, tender: "50".into(), reference: String::new(), validated: false, from_sale: true, made: vec![("Cash".into(), 30.0)], note: Some("n".into()), error: Some("e".into()), socid: 5, customer: "Cliente 5".into(), credit: 100000.0, terms: vec![PayTerm { id: 0, label: "Sin condición".into(), days: 0 }, PayTerm { id: 2, label: "30 jours".into(), days: 30 }], term_sel: 1, discounts: vec![Credit { id: 8, amount_ttc: 100000.0, reference: "NC-0008".into(), description: "(CREDIT_NOTE)".into() }], disc_sel: 0, disc_amount: "10000.00".into(), disc_pick: None, refund: false, condition: "Contado".into(), due_ts: 1792972773, kind: 0 });
+            app.screen = Screen::Payment(Payment { invoice_id: 1, total: 100.0, credits: 20.0, remain: 100.0, methods, sel: 0, stage: PayStage::Amount, tender: "50".into(), reference: String::new(), validated: false, from_sale: true, made: vec![("Cash".into(), 30.0)], note: Some("n".into()), error: Some("e".into()), socid: 5, customer: "Cliente 5".into(), credit: 100000.0, terms: vec![PayTerm { id: 0, label: "Sin condición".into(), days: 0 }, PayTerm { id: 2, label: "30 jours".into(), days: 30 }], term_sel: 1, discounts: vec![Credit { id: 8, amount_ttc: 100000.0, reference: "NC-0008".into(), description: "(CREDIT_NOTE)".into() }], disc_sel: 0, disc_amount: "10000.00".into(), disc_pick: None, refund: false, condition: "Contado".into(), term_id: 1, due_ts: 1792972773, kind: 0 });
             render(&app, w, h);
             for st in [PayStage::Choose, PayStage::ConfirmFull, PayStage::ConfirmLeave, PayStage::NoPayTerms, PayStage::NoPayConfirm, PayStage::DiscountPick, PayStage::DiscountAmount] {
                 if let Screen::Payment(p) = &mut app.screen {
@@ -797,7 +822,7 @@ mod tests {
                 }
                 render(&app, w, h);
             }
-            app.screen = Screen::Done(Done { invoice_id: 1, reference: "FA1".into(), total: 100.0, tendered: Some(200.0), change: 100.0, method: "Cash".into(), refund: false, print_msg: Some("ok".into()), doc: None });
+            app.screen = Screen::Done(Done { invoice_id: 1, reference: "FA1".into(), total: 100.0, tendered: Some(200.0), change: 100.0, method: "Cash".into(), refund: false, pending: None, print_msg: Some("ok".into()), doc: None });
             render(&app, w, h);
             let data = json!({
                 "users": [{"id": 2, "name": "Ana"}],

@@ -25,9 +25,14 @@ def total(inv):
         t += float(l["subprice"]) * float(l["qty"]) * (1 - float(l.get("remise_percent", 0)) / 100) * (1 + float(l["tva_tx"]) / 100)
     inv["total_ttc"] = str(round(t, 2)); paid = sum(p["amount"] for p in inv["payments"])
     inv["remaintopay"] = str(round(t - paid, 2)); inv["paye"] = "1" if abs(t - paid) < 0.01 and inv["status"] >= 1 else "0"
+TERMS = {"0": "Contado", "1": "Due Upon Receipt", "2": "30 jours"}
 def view(inv):
     v = {k: inv[k] for k in ("id", "ref", "type", "socid", "status", "total_ttc", "remaintopay", "paye", "lines")}
-    v["cond_reglement_doc"] = "Contado"
+    # Dolibarr copies the thirdparty's payment term into the invoice; a draft created by the
+    # terminal comes with one, so the app can skip the term list.
+    cid = str(inv.get("cond_reglement_id", 0))
+    v["cond_reglement_id"] = cid
+    v["cond_reglement_doc"] = TERMS.get(cid, "Contado")
     v["date_lim_reglement"] = 1792972773 + 15 * 86400
     v["totalpaid"] = sum(p["amount"] for p in inv["payments"]); v["date_creation"] = 1792972773; return v
 class H(BaseHTTPRequestHandler):
@@ -82,9 +87,10 @@ class H(BaseHTTPRequestHandler):
             inv = S["inv"].get(int(m[1]))
             if inv is None: return self.reply(404, {"error": {"message": "nf"}})
             inv["paymentterms"] = body.get("cond_reglement_id")
+            inv["cond_reglement_id"] = str(body.get("cond_reglement_id") or 0)
             return self.reply(200, {"success": 1})
         if path == "/invoices" and method == "POST":
-            S["next"] += 1; i = S["next"]; S["inv"][i] = {"id": str(i), "ref": f"(PROV{i})", "type": str(body.get("type", 0)), "socid": str(body["socid"]), "status": 0, "lines": [], "payments": [], "body": body}
+            S["next"] += 1; i = S["next"]; S["inv"][i] = {"id": str(i), "ref": f"(PROV{i})", "type": str(body.get("type", 0)), "socid": str(body["socid"]), "status": 0, "lines": [], "payments": [], "cond_reglement_id": str(body.get("cond_reglement_id", 1)), "body": body}
             total(S["inv"][i]); return self.reply(200, i)
         if path == "/invoices" and method == "GET":
             st = re.search(r"status=(\w+)", self.path); st = st[1] if st else None

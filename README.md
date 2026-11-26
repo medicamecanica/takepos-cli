@@ -87,10 +87,18 @@ then T/P decide whether the money goes back at once or in parts.
   (the note total is negative, so the refund is a negative payment: `totalpaid = -total`, `remaintopay = 0`).
   Verified against a real instance. The refund does not change the source invoice. Reports show refunds and
   credit notes as positive magnitudes in their own columns.
-- **V — validar sin cobrar (diferido).** With the payment screen open, V lists the payment terms
-  (`setup/dictionary/payment_terms`, plus "sin condición" = 0), asks for confirmation and validates the
-  invoice without registering any payment. The term goes to the invoice with
-  `PUT /takeposext/invoices/{id}/paymentterms`; the balance is left pending and Alt+F5 collects it later.
+- **V — validar sin cobrar (diferido).** With the payment screen open, V validates the invoice without
+  registering any payment and leaves the balance pending for Alt+F5, with the term set through
+  `PUT /takeposext/invoices/{id}/paymentterms`. The choice of term depends on the invoice:
+  - It already carries one (`cond_reglement_id`, copied from the thirdparty when the draft was created):
+    the list is skipped and only the confirmation is shown, with that term marked. `Esc/N` goes back to the
+    list to change it.
+  - It has none: the list (`setup/dictionary/payment_terms`, plus "sin condición" = 0) is shown first.
+  - The invoice is **already validated** (an open invoice from Alt+F5, or a credit note): V never validates
+    again — the hint there reads *V condición de pago* and only the term changes. A credit note, which has
+    no terms, keeps D for its credits.
+  After the confirmation the app opens the same done dialog as a payment, so the ticket can be printed
+  (`P`) or saved (`G`); the dialog shows the pending balance.
 - **D — aplicar descuento (anticipo o nota crédito).** D lists the thirdparty's fixed-amount credits
   (`fixedamountdiscounts`, the same ones as Alt+F6). It preloads the **smaller of the credit and the balance**
   (never more than the invoice owes) and lets you lower it, never raise it. If you apply less than the whole
@@ -137,11 +145,13 @@ received, advances applied, payments by method and per-user totals.
 - 2 live tests (all GET endpoints, and a real ticket print) that run only with credentials in the
   environment: `TAKEPOS_KEY` or `TAKEPOS_USER` + `TAKEPOS_PASS` (plus `TAKEPOS_URL`). Without them they
   are skipped, so `cargo test` stays offline.
-- 12 end-to-end tests that drive the real `App` with key events against a mock Dolibarr over HTTP:
+- 13 end-to-end tests that drive the real `App` with key events against a mock Dolibarr over HTTP:
   login → scan → minimum-price refusal → exact discount → card payment → print; advance as line;
   advance as payment; advance with an initial installment, pending balance paid later and turned into
-  credit; credit note refunded whole and in parts; password login; settings server test;
-  stacked partial payments; pending invoice paid with cash change.
+  credit; validate without payment with terms (skipped when the invoice already has one) and the print
+  dialog; an open invoice whose V only changes the term, never validating twice; credit note refunded
+  whole and in parts; password login; settings server test; stacked partial payments; pending invoice
+  paid with cash change.
 - 1 render test of every screen and modal at 120x40, 80x24 and 40x12.
 - Not tested against a real Dolibarr/TakePOS install: see VERIFY below.
 
