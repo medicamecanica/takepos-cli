@@ -9,6 +9,11 @@ Terminal (ratatui) point of sale for Dolibarr v21+, keyboard-first, on top of th
 > The module depends on **TakePOS**, **Invoices** and **API/Web services**; without it the app cannot open
 > a session (every `/takeposext/...` call answers 404) and gives no sales, printing, cash control or reports.
 
+The zip is rebuilt from the module folder with `dev/package_module.py <path of the module>`
+(e.g. `/data/var/www/html/napo/custom/takeposext`): it reads the version from the descriptor
+`core/modules/modTakeposext.class.php`, writes `module_takeposext-<version>.zip` next to the repo and
+deletes any other `module_*.zip` already packaged there.
+
 ## Build / run / test
     cargo run --release
     cargo test                                   # unit + render tests
