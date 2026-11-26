@@ -27,6 +27,8 @@ def total(inv):
     inv["remaintopay"] = str(round(t - paid, 2)); inv["paye"] = "1" if abs(t - paid) < 0.01 and inv["status"] >= 1 else "0"
 def view(inv):
     v = {k: inv[k] for k in ("id", "ref", "type", "socid", "status", "total_ttc", "remaintopay", "paye", "lines")}
+    v["cond_reglement_doc"] = "Contado"
+    v["date_lim_reglement"] = 1792972773 + 15 * 86400
     v["totalpaid"] = sum(p["amount"] for p in inv["payments"]); v["date_creation"] = 1792972773; return v
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -103,7 +105,10 @@ class H(BaseHTTPRequestHandler):
         if path == "/invoices/paymentsdistributed" and method == "POST":
             for k, v in body["arrayofamounts"].items():
                 inv = S["inv"][int(k)]; total(inv); amount = float(v["amount"])
-                if amount > float(inv["remaintopay"]) + 0.01: return self.reply(400, {"error": {"message": "amount higher than remain"}})
+                # Dolibarr books a credit note (type 2) payment negative, whatever the sign sent,
+                # and refuses more than the remainder in absolute value.
+                if inv.get("type") == "2": amount = -abs(amount)
+                if abs(amount) > abs(float(inv["remaintopay"])) + 0.01: return self.reply(400, {"error": {"message": "amount higher than remain"}})
                 inv["payments"].append({"amount": amount, "body": body}); total(inv)
             return self.reply(200, 1)
         m = re.match(r"/invoices/(\d+)(/.*)?$", path)

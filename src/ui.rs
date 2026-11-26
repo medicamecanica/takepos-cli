@@ -222,7 +222,7 @@ PAGO  ↑↓ o 1-9 método, Enter; digite el monto (abono parcial) o Enter vací
       completo (pide confirmar). Los abonos se apilan, también con otros métodos.
 CIERRE (F9)  ←/→ usuario · R rango · N abrir caja · C cerrar caja
 HORAS  (F8)  ←/→ usuario · T pagos/facturación · PgUp/PgDn día · R rango
-NOTA CRÉDITO  Espacio marca · +/- cantidad · M reembolso/crédito · A todo
+NOTA CRÉDITO  Espacio marca · +/- cantidad · T total · P parcial · Esc salir · A todo
 Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
             let area = centered(f.area(), 82, 28);
             f.render_widget(Clear, area);
@@ -258,7 +258,10 @@ Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
                 DraftKind::Pending => "Facturas pendientes de pago (Enter para abonar/pagar)",
                 DraftKind::Search => "Resultados de la búsqueda (Enter abre la factura)",
             },
-            items.iter().map(|d| format!("{:<38} cliente #{:<6} {}", d.reference, d.customer_id, money(d.total))).collect(),
+            items
+                .iter()
+                .map(|d| format!("{:<34} cliente #{:<6} {:>14}  {}", d.reference, d.customer_id, money(d.total), due_badge(d.due_ts)))
+                .collect(),
             *sel,
             84,
         ),
@@ -337,6 +340,7 @@ Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
                 Line::from(vec![bold(format!("{kind} {}  ", v.reference)), Span::styled(state.to_string(), Style::default().fg(Color::Yellow))]),
                 Line::from(format!("Cliente: {}   Fecha: {}", v.customer, v.date)),
                 Line::from(format!("Total: {}   Pagado: {}   Saldo: {}", money(v.total), money(v.paid), money(v.remain))),
+                due_line(&v.terms, v.due_ts),
                 Line::from(""),
                 Line::from(Span::styled(format!("Líneas ({}) — ↑↓ desplaza", v.lines.len()), Style::default().fg(ACCENT))),
             ];
@@ -356,11 +360,14 @@ Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
             if v.status == 0 {
                 hint.push("Enter/C cargar como venta");
             }
-            if v.status >= 1 && v.kind == 0 && !v.paye && v.remain > 0.005 {
+            if v.kind == 2 && v.remain < -0.005 {
+                hint.push("P reembolsar (total o en partes)");
+            }
+            if v.status >= 1 && (v.kind == 0 || v.kind == 3) && !v.paye && v.remain > 0.005 {
                 hint.push("P pagar/abonar");
             }
-            if v.status >= 1 && v.kind == 0 {
-                hint.push("N nota crédito");
+            if v.status >= 1 && (v.kind == 0 || v.kind == 3) && v.paye {
+                hint.push("N nota crédito (devolución)");
             }
             hint.push("I imprimir");
             hint.push("G guardar PDF");
@@ -373,7 +380,13 @@ Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
             f.render_widget(Clear, area);
             let mut lines = vec![
                 Line::from(format!("Factura origen: {}", d.reference)),
-                Line::from(format!("Destino del valor:  {}   (M cambia)", if d.refund { "[x] Reembolso  [ ] Descuento/crédito" } else { "[ ] Reembolso  [x] Descuento/crédito" })),
+                Line::from(format!(
+                    "Destino:  {}",
+                    match d.dest {
+                        NcDest::Total => "[x] Total (Enter/T)   [ ] Parcial (P)   · Esc salir",
+                        NcDest::Partial => "[ ] Total (Enter/T)   [x] Parcial (P)   · Esc salir",
+                    }
+                )),
                 Line::from(""),
             ];
             for (i, l) in d.lines.iter().enumerate() {
@@ -382,7 +395,7 @@ Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(format!("TOTAL NOTA CRÉDITO: {}", money(d.total())), Style::default().add_modifier(Modifier::BOLD).fg(Color::Yellow))));
-            lines.push(Line::from("Espacio marca · +/- cantidad · A todo · M destino · Enter crea · Esc cancela"));
+            lines.push(Line::from("Espacio marca · +/- cantidad · A todo · Enter/T reembolso total · P reembolso parcial · Esc salir"));
             f.render_widget(Paragraph::new(lines).block(block("Nota crédito (F3)")), area);
         }
     }
@@ -391,9 +404,12 @@ Esc cancela cualquier diálogo sin cambiar la venta. Ctrl+Q sale.";
 // ---------- payment / done ----------
 
 fn draw_payment(f: &mut Frame, app: &App, p: &Payment) {
-    let rows = Layout::vertical([Constraint::Length(8), Constraint::Min(4), Constraint::Length(6), Constraint::Length(1)]).split(f.area());
+    let rows = Layout::vertical([Constraint::Length(9), Constraint::Min(4), Constraint::Length(6), Constraint::Length(1)]).split(f.area());
     let due = p.due();
-    let mut head = vec![Line::from(Span::styled(format!("SALDO A PAGAR: {}", money(due)), Style::default().add_modifier(Modifier::BOLD).fg(Color::Yellow)))];
+    let mut head = vec![Line::from(Span::styled(
+        format!("{}: {}", if p.refund { "SALDO A REEMBOLSAR" } else { "SALDO A PAGAR" }, money(due)),
+        Style::default().add_modifier(Modifier::BOLD).fg(Color::Yellow),
+    ))];
     head.push(Line::from(format!(
         "Total factura: {}   Pagado: {}{}",
         money(p.total),
@@ -413,7 +429,16 @@ fn draw_payment(f: &mut Frame, app: &App, p: &Payment) {
     if p.credit > 0.005 {
         head.push(Line::from(Span::styled(format!("Dto. disp. de {}: {}", p.customer, money(p.credit)), Style::default().fg(ACCENT))));
     }
-    head.push(Line::from(if p.validated { "Factura validada: ya no se puede editar la venta; los pagos se apilan hasta saldar." } else { "Borrador listo (Esc regresa a la venta)." }));
+    if !p.condition.is_empty() || p.due_ts > 0 {
+        head.push(due_line(&p.condition, p.due_ts));
+    }
+    head.push(Line::from(if p.refund {
+        "Nota crédito validada: los reembolsos se apilan hasta devolver el total."
+    } else if p.validated {
+        "Factura validada: ya no se puede editar la venta; los pagos se apilan hasta saldar."
+    } else {
+        "Borrador listo (Esc regresa a la venta)."
+    }));
     f.render_widget(Paragraph::new(head).block(block("Pago (F12)")), rows[0]);
 
     let items: Vec<ListItem> = p.methods.iter().enumerate().map(|(i, m)| ListItem::new(format!("{}. {}", i + 1, m.label))).collect();
@@ -501,10 +526,13 @@ fn draw_done(f: &mut Frame, d: &Done) {
     let area = centered(f.area(), 70, 13);
     f.render_widget(Clear, area);
     let mut lines = vec![
-        Line::from(Span::styled("VENTA COMPLETADA", Style::default().add_modifier(Modifier::BOLD).fg(Color::Green))),
+        Line::from(Span::styled(
+            if d.refund { "REEMBOLSO REGISTRADO" } else { "VENTA COMPLETADA" },
+            Style::default().add_modifier(Modifier::BOLD).fg(if d.refund { Color::Yellow } else { Color::Green }),
+        )),
         Line::from(""),
         Line::from(format!("Factura: {}", d.reference)),
-        Line::from(format!("Total:   {}", money(d.total))),
+        Line::from(format!("{}: {}", if d.refund { "Reembolsado" } else { "Total" }, money(d.total))),
         Line::from(format!("Método:  {}", d.method)),
     ];
     if let Some(t) = d.tendered {
@@ -517,6 +545,22 @@ fn draw_done(f: &mut Frame, d: &Done) {
     lines.push(Line::from(""));
     lines.push(Line::from("Enter nueva venta · P imprimir · G guardar archivo"));
     f.render_widget(Paragraph::new(lines).alignment(Alignment::Left).block(block("Pago aceptado")).wrap(Wrap { trim: true }), area);
+}
+
+/// Payment terms + due date, flagged in red (bold) when the date has passed.
+fn due_line(terms: &str, due_ts: i64) -> Line<'static> {
+    let terms = if terms.is_empty() { "—" } else { terms };
+    let when = if due_ts > 0 { due_date(due_ts) } else { "—".to_string() };
+    let mut spans = vec![Span::raw(format!("Condición: {terms}   Vence: {when}"))];
+    match overdue_days(due_ts) {
+        Some(d) if d > 0 => spans.push(Span::styled(
+            format!("   ⚠ VENCIDA hace {d} día(s)"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        Some(0) => spans.push(Span::styled("   ⚠ vence hoy", Style::default().fg(Color::Yellow))),
+        _ => {}
+    }
+    Line::from(spans)
 }
 
 // ---------- reports ----------
@@ -707,7 +751,7 @@ mod tests {
                 Modal::AdvanceMenu(1),
                 Modal::Results { items, sel: 1 },
                 Modal::Credits { items: vec![Credit { id: 3, amount_ttc: 5000.0, reference: "AC1".into(), description: "d".into() }], sel: 0 },
-                Modal::Drafts { items: vec![Draft { id: 1, reference: "(PROV1)".into(), customer_id: 5, total: 100.0 }], sel: 0, kind: DraftKind::CreditSource },
+                Modal::Drafts { items: vec![Draft { id: 1, reference: "(PROV1)".into(), customer_id: 5, total: 100.0, due_ts: 1792972773 }], sel: 0, kind: DraftKind::CreditSource },
                 Modal::Form(Form::new(FormKind::Line, "t", "hint", &[("Cantidad", "2".into(), true), ("Descuento", String::new(), true)])),
                 Modal::Invoice(InvoiceView {
                     id: 1,
@@ -720,6 +764,8 @@ mod tests {
                     total: 100.0,
                     paid: 40.0,
                     remain: 60.0,
+                    terms: "Contado".into(),
+                    due_ts: 1792972773,
                     lines: (0..14).map(|i| (format!("Producto {i}"), 1.0, 10.0)).collect(),
                     payments: vec![("CB".into(), 40.0, "2026-10-25".into())],
                     scroll: 3,
@@ -734,7 +780,7 @@ mod tests {
                     socid: 5,
                     lines: vec![CnLine { line_id: 1, fk_product: 1, label: "x".into(), desc: String::new(), qty_max: 2.0, qty: 2.0, selected: true, subprice: 10.0, vat: 19.0, remise: 0.0, kind: 0 }],
                     sel: 0,
-                    refund: false,
+                    dest: NcDest::Total,
                 }),
             ];
             for m in modals {
@@ -743,7 +789,7 @@ mod tests {
             }
             app.modal = Modal::None;
             let methods = vec![PayMethod { id: 4, label: "Cash/Caja".into(), bank_id: 1, bank_label: "Caja".into(), cash: true }];
-            app.screen = Screen::Payment(Payment { invoice_id: 1, total: 100.0, credits: 20.0, remain: 100.0, methods, sel: 0, stage: PayStage::Amount, tender: "50".into(), reference: String::new(), validated: false, from_sale: true, made: vec![("Cash".into(), 30.0)], note: Some("n".into()), error: Some("e".into()), socid: 5, customer: "Cliente 5".into(), credit: 100000.0, terms: vec![PayTerm { id: 0, label: "Sin condición".into(), days: 0 }, PayTerm { id: 2, label: "30 jours".into(), days: 30 }], term_sel: 1, discounts: vec![Credit { id: 8, amount_ttc: 100000.0, reference: "NC-0008".into(), description: "(CREDIT_NOTE)".into() }], disc_sel: 0, disc_amount: "10000.00".into(), disc_pick: None });
+            app.screen = Screen::Payment(Payment { invoice_id: 1, total: 100.0, credits: 20.0, remain: 100.0, methods, sel: 0, stage: PayStage::Amount, tender: "50".into(), reference: String::new(), validated: false, from_sale: true, made: vec![("Cash".into(), 30.0)], note: Some("n".into()), error: Some("e".into()), socid: 5, customer: "Cliente 5".into(), credit: 100000.0, terms: vec![PayTerm { id: 0, label: "Sin condición".into(), days: 0 }, PayTerm { id: 2, label: "30 jours".into(), days: 30 }], term_sel: 1, discounts: vec![Credit { id: 8, amount_ttc: 100000.0, reference: "NC-0008".into(), description: "(CREDIT_NOTE)".into() }], disc_sel: 0, disc_amount: "10000.00".into(), disc_pick: None, refund: false, condition: "Contado".into(), due_ts: 1792972773 });
             render(&app, w, h);
             for st in [PayStage::Choose, PayStage::ConfirmFull, PayStage::ConfirmLeave, PayStage::NoPayTerms, PayStage::NoPayConfirm, PayStage::DiscountPick, PayStage::DiscountAmount] {
                 if let Screen::Payment(p) = &mut app.screen {
@@ -751,7 +797,7 @@ mod tests {
                 }
                 render(&app, w, h);
             }
-            app.screen = Screen::Done(Done { invoice_id: 1, reference: "FA1".into(), total: 100.0, tendered: Some(200.0), change: 100.0, method: "Cash".into(), print_msg: Some("ok".into()), doc: None });
+            app.screen = Screen::Done(Done { invoice_id: 1, reference: "FA1".into(), total: 100.0, tendered: Some(200.0), change: 100.0, method: "Cash".into(), refund: false, print_msg: Some("ok".into()), doc: None });
             render(&app, w, h);
             let data = json!({
                 "users": [{"id": 2, "name": "Ana"}],

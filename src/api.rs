@@ -82,6 +82,21 @@ pub fn day_start_ts() -> i64 {
     Local.from_local_datetime(&d).earliest().map(|t| t.timestamp()).unwrap_or_else(now_ts)
 }
 
+/// Payment terms of an invoice as Dolibarr labels them (`cond_reglement_doc`, else the code).
+pub fn invoice_terms(v: &Value) -> String {
+    let doc = vs(v, "cond_reglement_doc");
+    if doc.is_empty() {
+        vs(v, "cond_reglement_code")
+    } else {
+        doc
+    }
+}
+
+/// Due date (`date_lim_reglement`) as a unix timestamp; 0 when the invoice carries none.
+pub fn invoice_due_ts(v: &Value) -> i64 {
+    vi(v, "date_lim_reglement")
+}
+
 /// Strip characters that could break out of a Dolibarr `sqlfilters` literal.
 fn sanitize(q: &str) -> String {
     q.chars().filter(|c| !matches!(c, '\'' | '"' | '%' | '\\' | '(' | ')' | ';')).collect::<String>().trim().to_string()

@@ -37,18 +37,36 @@ Terminal (ratatui) point of sale for Dolibarr v21+, keyboard-first, on top of th
 | Enter (lookup) | barcode → ref → thirdparty barcode → text search (ref/label/barcode), stock shown as `📦 n` | `/products/barcode`, `/products/ref`, `/thirdparties/barcode`, `/products?includestockdata=1` |
 | Enter on a line | quantity + **monetary discount** (tax incl., rounded to the step, never below the product's minimum price) | `/takeposext/invoices/{id}/lines/{lid}/discount` (TTC base, exact) |
 | F2 | change user | — |
-| F3 | credit note: all lines pre-selected, choose quantities, refund or keep as customer credit | `POST /invoices` type 2 + `fk_facture_source`, `validate`, `payments` or `markAsCreditAvailable` |
+| F3 | credit note: all lines pre-selected, pick quantities, then **T** refund it all (default), **P** refund it in parts through the normal payment screen, **Esc** leave without creating it | `POST /invoices` type 2 + `fk_facture_source`, `validate`, `paymentsdistributed` |
 | F4 / F5 | freeze / resume (drafts of this terminal) | `/invoices` drafts |
 | F6 | customer (Ctrl+N creates) | `/thirdparties` |
-| F7 | **search any POS invoice** by reference, customer and date range, open it (lines, totals, payments) and act on it: P pay/add payment, N credit note, Enter load a draft as the sale, I print, G save PDF | `/invoices?sqlfilters=…`, `/invoices/{id}`, `/invoices/{id}/payments` |
+| F7 | **search any POS invoice** by reference, customer and date range, open it (lines, totals, payment terms, due date, payments) and act on it: P pay/refund (credit notes included, in parts), N credit note (standard invoice or advance), Enter load a draft as the sale, I print, G save PDF | `/invoices?sqlfilters=…`, `/invoices/{id}`, `/invoices/{id}/payments` |
 | F8 | **payments per hour** (T switches to invoiced amounts), bar chart, radio: everyone / each user (current user by default); only hours with events, bucketed in this computer's timezone | `/takeposext/cashhourly` (raw events) |
 | F9 | closing report by time range and by user (only users who invoiced); N opens cash control, C closes it | `/takeposext/cashreport`, `/takeposext/cashcontrol` |
 | F12 | totalize → payment (partial payments stack) → receipt printed by the backend | `validate`, `/invoices/paymentsdistributed`, `/takeposext/invoices/{id}/print` |
-| Alt+F5 | pending invoices of this terminal (`paye=0`): pay or add a partial payment | `/invoices?status=unpaid` |
+| Alt+F5 | pending invoices of this terminal (`paye=0`): pay or add a partial payment; each row shows its due-date badge (`VENCIDA 5d`, `vence hoy`, `en 3d`) | `/invoices?status=unpaid` |
 | Alt+F6 | advances: apply available, create new (deposit invoice, cash, credit), remove | `fixedamountdiscounts`, `usediscount`, `usecreditnote`, `markAsCreditAvailable` |
 | Alt+F2 / Alt+F3 / Alt+F12 / Alt+O | consult with stock / pre-liquidation / cancel sale / menu | — |
 
 Alt+Fn is swallowed by some terminals: everything is also in the Alt+O menu.
+
+## Payment terms and due dates
+Every invoice view shows the payment terms (`cond_reglement_doc`, e.g. *Réglement à 60 jours fin de mois*)
+and the due date (`date_lim_reglement`). Once the date has passed the line is red and bold
+(`⚠ VENCIDA hace N día(s)`, `⚠ vence hoy`), and the pending-invoice and search lists carry the same
+badge so an overdue customer is visible before opening anything.
+
+## Credit notes and advances
+A credit note follows the normal invoice cycle:
+- **T / Enter — total** (default): one refund of the whole note, in cash, right after validating it.
+- **P — partial**: the note is validated and the payment screen opens in refund mode; refunds stack
+  until the note is closed, exactly like a sale. It can be continued later with `P` on the note.
+- **Esc — leave**: nothing is created.
+
+The amount typed is a magnitude; Dolibarr books `type = 2` payments negative itself and refuses
+more than the note's remainder. An advance (deposit invoice, type 3) cannot take a payment once it
+is paid, so it is refunded through the same cycle: `N` on the advance creates its credit note and
+then T/P decide whether the money goes back at once or in parts.
 
 ## Payments
 - The methods and the account each one pays into come from the terminal
@@ -108,13 +126,15 @@ creating it right after login (opening amount). The closing report includes sale
 received, advances applied, payments by method and per-user totals.
 
 ## Tested here
-- 7 unit tests (money format, es-CO parsing, discount math, multiprices, terminal JSON, credit note total, hourly buckets).
+- 8 unit tests (money format, es-CO parsing, discount math, multiprices, terminal JSON, credit note
+  total, hourly buckets, due-date badges).
 - 2 live tests (all GET endpoints, and a real ticket print) that run only with credentials in the
   environment: `TAKEPOS_KEY` or `TAKEPOS_USER` + `TAKEPOS_PASS` (plus `TAKEPOS_URL`). Without them they
   are skipped, so `cargo test` stays offline.
 - 11 end-to-end tests that drive the real `App` with key events against a mock Dolibarr over HTTP:
   login → scan → minimum-price refusal → exact discount → card payment → print; advance as line;
-  advance as payment; credit note refund and credit modes; password login; settings server test; stacked partial payments; pending invoice paid with cash change.
+  advance as payment; credit note refunded whole and in parts; password login; settings server test;
+  stacked partial payments; pending invoice paid with cash change.
 - 1 render test of every screen and modal at 120x40, 80x24 and 40x12.
 - Not tested against a real Dolibarr/TakePOS install: see VERIFY below.
 

@@ -172,7 +172,7 @@ impl App {
                 if txt.is_empty() {
                     match api.list_recent(15, &self.cfg.terminal) {
                         Ok(v) if !v.is_empty() => {
-                            let items = v.iter().map(|i| Draft { id: vi(i, "id"), reference: vs(i, "ref"), customer_id: vi(i, "socid"), total: vf(i, "total_ttc") }).collect();
+                            let items = v.iter().map(|i| Draft { id: vi(i, "id"), reference: vs(i, "ref"), customer_id: vi(i, "socid"), total: vf(i, "total_ttc"), due_ts: invoice_due_ts(i) }).collect();
                             self.modal = Modal::Drafts { items, sel: 0, kind: DraftKind::CreditSource };
                         }
                         Ok(_) => self.warn("No hay facturas recientes de este terminal"),
@@ -435,8 +435,11 @@ impl App {
             Ok(v) => v,
             Err(e) => return self.err(e),
         };
-        if vi(&inv, "type") != 0 || vi(&inv, "status") < 1 {
-            return self.warn("Solo se puede crear nota crédito de una factura estándar validada");
+        // A deposit (advance, type 3) is refunded through this same cycle: Dolibarr refuses a
+        // payment on an invoice whose remainder is 0, so the money goes back as a credit note.
+        let kind = vi(&inv, "type");
+        if (kind != 0 && kind != 3) || vi(&inv, "status") < 1 {
+            return self.warn("Solo una factura estándar o un anticipo validados admiten nota crédito");
         }
         let mut lines = vec![];
         if let Some(arr) = inv.get("lines").and_then(|l| l.as_array()) {
@@ -469,7 +472,7 @@ impl App {
         if lines.is_empty() {
             return self.warn("La factura no tiene líneas que se puedan devolver");
         }
-        self.modal = Modal::CreditNote(CreditNoteDlg { invoice_id: id, reference: vs(&inv, "ref"), socid: vi(&inv, "socid"), lines, sel: 0, refund: true });
+        self.modal = Modal::CreditNote(CreditNoteDlg { invoice_id: id, reference: vs(&inv, "ref"), socid: vi(&inv, "socid"), lines, sel: 0, dest: NcDest::Total });
     }
 
     pub(crate) fn modal_credit_note(&mut self, k: KeyEvent, mut d: CreditNoteDlg) -> Option<Modal> {
@@ -490,11 +493,29 @@ impl App {
                 let l = &mut d.lines[d.sel];
                 l.qty = (l.qty - 1.0).max(1.0_f64.min(l.qty_max));
             }
-            KeyCode::Char('m') | KeyCode::Char('M') => d.refund = !d.refund,
+            // The three destinations of a note: total (Enter, the default), partial (P, the
+            // same cycle as any invoice) and leave (Esc above, nothing is created).
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                d.dest = NcDest::Total;
+                if d.lines.iter().any(|l| l.selected) {
+                    self.execute_credit_note(&d);
+                    return None;
+                }
+                self.warn("Seleccione al menos una línea (Espacio)");
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                d.dest = NcDest::Partial;
+                if d.lines.iter().any(|l| l.selected) {
+                    self.execute_credit_note(&d);
+                    return None;
+                }
+                self.warn("Seleccione al menos una línea (Espacio)");
+            }
             KeyCode::Enter => {
                 if !d.lines.iter().any(|l| l.selected) {
                     self.warn("Seleccione al menos una línea (Espacio)");
                 } else {
+                    d.dest = NcDest::Total;
                     self.execute_credit_note(&d);
                     return None;
                 }
@@ -505,7 +526,8 @@ impl App {
     }
 
     /// type = 2 invoice with fk_facture_source (lines keep the original price, inverted), then
-    /// either refunded (payment) or kept as customer credit (markAsCreditAvailable).
+    /// refunded whole (`NcDest::Total`) or handed to the normal payment cycle to refund in parts
+    /// (`NcDest::Partial`), exactly like a standard invoice with a balance.
     fn execute_credit_note(&mut self, d: &CreditNoteDlg) {
         let Some(api) = self.api() else { return };
         self.drain = true;
@@ -538,22 +560,24 @@ impl App {
         }
         let reference = api.get_invoice(cn).map(|v| vs(&v, "ref")).unwrap_or_else(|_| format!("#{cn}"));
         let total = d.total();
-        let outcome: Result<String> = if d.refund {
-            self.pay_setup(&api).and_then(|ms| {
-                let m = ms.iter().find(|m| m.cash).or(ms.first()).ok_or_else(|| anyhow!("sin métodos de pago"))?;
-                if m.bank_id <= 0 {
-                    return Err(anyhow!("el método {} no tiene cuenta bancaria", m.label));
-                }
-                // The credit note total is negative, so the refund is negative too: that is what closes
-                // the note (totalpaid = -total, remaintopay = 0) and what the bank balance needs.
-                // The amount is the server's remainder, not our own rounding.
-                let amount = api.get_invoice(cn).ok().map(|v| vf(&v, "remaintopay")).filter(|a| a.abs() > 0.005).unwrap_or(-total);
-                api.add_payment_amount(cn, m.id, m.bank_id, &reference, amount)?;
-                Ok(format!("reembolsado en {}", m.label))
-            })
-        } else {
-            api.mark_credit_available(cn).map(|_| "queda como crédito del cliente (anticipo disponible)".to_string())
-        };
+        // Partial: validate and open the normal payment screen (refund mode), so the cashier
+        // refunds it in parts with the same cycle as any invoice.
+        if d.dest == NcDest::Partial {
+            self.info(format!("Nota crédito {reference} por {}: reembolso parcial, indique el importe", money(total)));
+            self.start_refund_payment(cn);
+            return;
+        }
+        let outcome: Result<String> = self.pay_setup(&api).and_then(|ms| {
+            let m = ms.iter().find(|m| m.cash).or(ms.first()).ok_or_else(|| anyhow!("sin métodos de pago"))?;
+            if m.bank_id <= 0 {
+                return Err(anyhow!("el método {} no tiene cuenta bancaria", m.label));
+            }
+            // Magnitude: Dolibarr books `type = 2` payments as negative itself, and it refuses an
+            // amount above the note's remainder.
+            let amount = api.get_invoice(cn).ok().map(|v| vf(&v, "remaintopay").abs()).filter(|a| *a > 0.005).unwrap_or(total);
+            api.add_payment_amount(cn, m.id, m.bank_id, &reference, amount)?;
+            Ok(format!("reembolsado en {}", m.label))
+        });
         match outcome {
             Ok(how) => {
                 let mut msg = format!("Nota crédito {reference} por {}: {how}", money(total));
@@ -698,7 +722,7 @@ impl App {
         self.drain = true;
         match api.list_pending(20, &self.cfg.terminal) {
             Ok(v) if !v.is_empty() => {
-                let items = v.iter().map(|i| Draft { id: vi(i, "id"), reference: vs(i, "ref"), customer_id: vi(i, "socid"), total: vf(i, "total_ttc") }).collect();
+                let items = v.iter().map(|i| Draft { id: vi(i, "id"), reference: vs(i, "ref"), customer_id: vi(i, "socid"), total: vf(i, "total_ttc"), due_ts: invoice_due_ts(i) }).collect();
                 self.modal = Modal::Drafts { items, sel: 0, kind: DraftKind::Pending };
             }
             Ok(_) => self.warn("No hay facturas pendientes de pago en este terminal"),
@@ -752,6 +776,61 @@ impl App {
             disc_sel: 0,
             disc_amount: String::new(),
             disc_pick: None,
+            refund: false,
+            condition: invoice_terms(&inv),
+            due_ts: invoice_due_ts(&inv),
+        });
+    }
+
+    /// Refund screen of a credit note: the same cycle as an invoice, with the amounts typed as
+    /// magnitudes (Dolibarr books `type = 2` payments negative). Reached from the `Parcial` option
+    /// of F3 and from `P` on a note that still has something to refund.
+    pub(crate) fn start_refund_payment(&mut self, id: i64) {
+        let Some(api) = self.api() else { return };
+        self.drain = true;
+        let inv = match api.get_invoice(id) {
+            Ok(v) => v,
+            Err(e) => return self.err(e),
+        };
+        let remain = vf(&inv, "remaintopay");
+        if vi(&inv, "status") < 1 || remain > -0.005 {
+            return self.warn("La nota crédito no tiene valor pendiente de reembolsar");
+        }
+        let methods = match self.pay_setup(&api) {
+            Ok(m) => m,
+            Err(e) => return self.err(e),
+        };
+        let socid = vi(&inv, "socid");
+        let cust = api.thirdparty(socid).ok().flatten();
+        let total = vf(&inv, "total_ttc");
+        let reference = vs(&inv, "ref");
+        self.screen = Screen::Payment(Payment {
+            invoice_id: id,
+            total,
+            credits: 0.0,
+            remain,
+            methods,
+            sel: 0,
+            stage: PayStage::Choose,
+            tender: String::new(),
+            reference: reference.clone(),
+            validated: true,
+            from_sale: false,
+            made: vec![],
+            note: Some(format!("Nota crédito {reference}: reembolsado {} · pendiente {}", money(rd((total - remain).abs())), money(remain.abs()))),
+            error: None,
+            socid,
+            customer: cust.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| format!("#{socid}")),
+            credit: cust.map(|c| c.credit).unwrap_or(0.0),
+            terms: vec![],
+            term_sel: 0,
+            discounts: vec![],
+            disc_sel: 0,
+            disc_amount: String::new(),
+            disc_pick: None,
+            refund: true,
+            condition: invoice_terms(&inv),
+            due_ts: invoice_due_ts(&inv),
         });
     }
 
@@ -828,7 +907,7 @@ impl App {
             Ok(v) if !v.is_empty() => {
                 let items = v
                     .iter()
-                    .map(|i| Draft { id: vi(i, "id"), reference: format!("{} {}", vs(i, "ref"), invoice_label(i)), customer_id: vi(i, "socid"), total: vf(i, "total_ttc") })
+                    .map(|i| Draft { id: vi(i, "id"), reference: format!("{} {}", vs(i, "ref"), invoice_label(i)), customer_id: vi(i, "socid"), total: vf(i, "total_ttc"), due_ts: invoice_due_ts(i) })
                     .collect();
                 self.modal = Modal::Drafts { items, sel: 0, kind: DraftKind::Search };
                 None
@@ -890,6 +969,8 @@ impl App {
             total,
             paid,
             remain,
+            terms: invoice_terms(&inv),
+            due_ts: invoice_due_ts(&inv),
             lines,
             payments,
             scroll: 0,
@@ -911,6 +992,11 @@ impl App {
             KeyCode::PageUp => v.scroll = v.scroll.saturating_sub(8),
             KeyCode::PageDown => v.scroll = (v.scroll + 8).min(v.lines.len().saturating_sub(1)),
             KeyCode::Char('p') | KeyCode::Char('P') => {
+                // A credit note is refunded with the same cycle as an invoice, in parts if needed.
+                if v.kind == 2 && v.remain < -0.005 {
+                    self.start_refund_payment(v.id);
+                    return None;
+                }
                 if v.status >= 1 && v.kind == 0 && !v.paye && v.remain > 0.005 {
                     self.start_pending_payment(v.id);
                     return None;
@@ -918,11 +1004,13 @@ impl App {
                 self.warn("La factura no tiene saldo pendiente");
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
-                if v.status >= 1 && v.kind == 0 {
+                // A deposit (advance) cannot take a payment once paid: its money goes back as a
+                // credit note, so it enters the same cycle as a standard invoice.
+                if v.status >= 1 && (v.kind == 0 || v.kind == 3) {
                     self.start_credit_note(v.id);
                     return None;
                 }
-                self.warn("Solo una factura estándar validada admite nota crédito");
+                self.warn("Solo una factura estándar o un anticipo validados admiten nota crédito");
             }
             KeyCode::Enter | KeyCode::Char('c') | KeyCode::Char('C') => {
                 if v.status != 0 {
@@ -958,6 +1046,7 @@ impl App {
                         let d = Done {
                             invoice_id: id,
                             reference: reference.to_string(),
+                            refund: false,
                             total: 0.0,
                             tendered: None,
                             change: 0.0,

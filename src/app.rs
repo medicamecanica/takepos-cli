@@ -177,21 +177,32 @@ pub struct Payment {
     pub disc_amount: String,
     /// Credit whose amount is being typed (the one picked in `DiscountPick`).
     pub disc_pick: Option<Credit>,
+    /// true = giving money back on a credit note: the amount typed is a magnitude and the
+    /// server books it negative (it negates `type = 2` invoices itself).
+    pub refund: bool,
+    /// Payment terms of the invoice being paid (`cond_reglement_doc`).
+    pub condition: String,
+    /// `date_lim_reglement` of the invoice; 0 = none.
+    pub due_ts: i64,
 }
 
 impl Payment {
-    /// Balance still to collect.
+    /// Balance still to collect, as a magnitude (to refund, when `refund`).
     pub fn due(&self) -> f64 {
-        if self.validated {
+        if self.refund {
+            rd(self.remain.abs())
+        } else if self.validated {
             rd(self.remain.max(0.0))
         } else {
             rd((self.total - self.credits).max(0.0))
         }
     }
 
-    /// Already paid (payments and applied credits), only meaningful once validated.
+    /// Already paid (or refunded), only meaningful once validated.
     pub fn paid(&self) -> f64 {
-        if self.validated {
+        if self.refund {
+            rd((self.total - self.remain).abs())
+        } else if self.validated {
             rd((self.total - self.remain).max(0.0))
         } else {
             0.0
@@ -206,6 +217,8 @@ pub struct Done {
     pub tendered: Option<f64>,
     pub change: f64,
     pub method: String,
+    /// true = the money went out (refund of a credit note).
+    pub refund: bool,
     pub print_msg: Option<String>,
     /// (filename, base64) returned by the print endpoint.
     pub doc: Option<(String, String)>,
@@ -239,6 +252,8 @@ pub struct Draft {
     pub reference: String,
     pub customer_id: i64,
     pub total: f64,
+    /// `date_lim_reglement` of the invoice; 0 = none. Used for the urgency badge of the lists.
+    pub due_ts: i64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -311,14 +326,24 @@ pub struct CnLine {
     pub kind: i64,
 }
 
+/// What to do with the value of a credit note, in the same cycle as a normal invoice:
+/// refund it whole, refund it in parts through the payment screen, or leave it (Esc).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NcDest {
+    /// Refund the whole note right away (the default).
+    Total,
+    /// Validate the note and refund it in parts, like any invoice with a balance.
+    Partial,
+}
+
 pub struct CreditNoteDlg {
     pub invoice_id: i64,
     pub reference: String,
     pub socid: i64,
     pub lines: Vec<CnLine>,
     pub sel: usize,
-    /// true = refund (payment), false = keep as customer credit (discount)
-    pub refund: bool,
+    /// Where the value goes; Esc leaves the dialog without creating the note.
+    pub dest: NcDest,
 }
 
 impl CreditNoteDlg {
@@ -341,6 +366,10 @@ pub struct InvoiceView {
     pub total: f64,
     pub paid: f64,
     pub remain: f64,
+    /// Payment terms (`cond_reglement_doc`) as the server labels them.
+    pub terms: String,
+    /// `date_lim_reglement`; 0 = no due date.
+    pub due_ts: i64,
     /// (label, qty, total ttc)
     pub lines: Vec<(String, f64, f64)>,
     /// (method, amount, date)
@@ -465,6 +494,30 @@ fn resolve(api: &Api, q: &str) -> Result<Vec<Product>> {
         return Ok(vec![p]);
     }
     api.search_products(q)
+}
+
+/// Days past the due date: > 0 overdue, 0 due today, < 0 still in time; None = no due date.
+pub fn overdue_days(due_ts: i64) -> Option<i64> {
+    if due_ts <= 0 {
+        return None;
+    }
+    Some((now_ts() - due_ts).div_euclid(86_400))
+}
+
+/// Due date as `dd/mm/aaaa` (empty when the invoice has none).
+pub fn due_date(due_ts: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(due_ts, 0).single().map(|d| d.format("%d/%m/%Y").to_string()).unwrap_or_default()
+}
+
+/// Short urgency badge for the lists: `VENCIDA 5d`, `vence hoy`, `en 3d` or empty.
+pub fn due_badge(due_ts: i64) -> String {
+    match overdue_days(due_ts) {
+        None => String::new(),
+        Some(d) if d > 0 => format!("VENCIDA {d}d"),
+        Some(0) => "vence hoy".to_string(),
+        Some(d) => format!("en {}d", -d),
+    }
 }
 
 /// Short stock label used in product lists.
@@ -1525,7 +1578,7 @@ impl App {
         let Some(api) = self.api() else { return };
         match api.list_drafts(20, &self.cfg.terminal) {
             Ok(v) if !v.is_empty() => {
-                let items = v.iter().map(|i| Draft { id: vi(i, "id"), reference: vs(i, "ref"), customer_id: vi(i, "socid"), total: vf(i, "total_ttc") }).collect();
+                let items = v.iter().map(|i| Draft { id: vi(i, "id"), reference: vs(i, "ref"), customer_id: vi(i, "socid"), total: vf(i, "total_ttc"), due_ts: invoice_due_ts(i) }).collect();
                 self.modal = Modal::Drafts { items, sel: 0, kind: DraftKind::Frozen };
             }
             Ok(_) => self.warn("No hay ventas congeladas"),
@@ -1690,6 +1743,9 @@ impl App {
             disc_sel: 0,
             disc_amount: String::new(),
             disc_pick: None,
+            refund: false,
+            condition: String::new(),
+            due_ts: 0,
         });
     }
 
@@ -1969,8 +2025,12 @@ impl App {
         p.note = None;
         let (mid, mlabel, bank_id, is_cash) = {
             let m = &p.methods[p.sel];
-            (m.id, m.label.clone(), m.bank_id, m.cash)
+            (m.id, m.label.clone(), m.bank_id, m.cash && !p.refund)
         };
+        let refund = p.refund;
+        // A refund owes money back (negative remainder); an invoice owes money in. Checked again
+        // after every server round trip: paying it all leaves no remainder.
+        let open = |p: &Payment| if refund { p.remain < -0.005 } else { p.remain > 0.005 };
         // Checked BEFORE validating: a validated invoice can no longer be edited or deleted.
         if amount > 0.005 && bank_id <= 0 {
             p.error = Some("Este método no tiene cuenta bancaria/caja (terminal bank_accounts).".into());
@@ -2011,7 +2071,7 @@ impl App {
             }
         };
         let mut paid_flag = paid_flag;
-        if p.remain > 0.005 && amount > 0.005 {
+        if open(p) && amount > 0.005 {
             let pay = rd(amount.min(p.due()));
             let before = p.remain;
             if let Err(e) = api.add_payment_amount(p.invoice_id, mid, bank_id, &p.reference, pay) {
@@ -2026,23 +2086,27 @@ impl App {
                 }
             };
             // What the server really took (it could differ from what was asked).
-            let applied = rd(before - p.remain);
+            let applied = if refund { rd((before - p.remain).abs()) } else { rd(before - p.remain) };
             p.made.push((mlabel.clone(), applied));
             if (applied - pay).abs() > 0.01 {
                 p.error = Some(format!("Aviso: el servidor registró {} y no {}", money(applied), money(pay)));
             }
-        } else if p.remain > 0.005 && amount <= 0.005 {
+        } else if open(p) && amount <= 0.005 {
             p.error = Some(format!("Queda un saldo de {} tras aplicar los anticipos: elija un método de pago", money(p.due())));
             p.stage = PayStage::Choose;
             return None;
         }
-        if p.remain > 0.005 {
+        if open(p) {
             p.stage = PayStage::Choose;
             p.tender.clear();
-            p.note = Some(format!("Abono registrado. Pagado {} · saldo {}. Elija otro método para completar.", money(p.paid()), money(p.due())));
+            p.note = Some(if refund {
+                format!("Reembolso registrado. Devuelto {} · pendiente {}. Elija otro método para completar.", money(p.paid()), money(p.due()))
+            } else {
+                format!("Abono registrado. Pagado {} · saldo {}. Elija otro método para completar.", money(p.paid()), money(p.due()))
+            });
             return None;
         }
-        if !paid_flag {
+        if !paid_flag && !refund {
             if let Err(e) = api.set_to_paid(p.invoice_id) {
                 p.error = Some(format!("No se pudo cerrar la factura como pagada: {e:#}. Enter reintenta."));
                 p.stage = PayStage::Choose;
@@ -2057,7 +2121,7 @@ impl App {
         Some(Done {
             invoice_id: p.invoice_id,
             reference,
-            total: p.total,
+            total: if refund { rd(p.total.abs()) } else { p.total },
             tendered: if is_cash { tendered } else { None },
             change: if is_cash { tendered.map(|t| rd((t - last).max(0.0))).unwrap_or(0.0) } else { 0.0 },
             method: match p.made.len() {
@@ -2065,6 +2129,7 @@ impl App {
                 1 => mlabel,
                 _ => "Varios métodos".to_string(),
             },
+            refund,
             print_msg: None,
             doc: None,
         })
@@ -2270,6 +2335,16 @@ mod tests {
     }
 
     #[test]
+    fn due_badge_marks_overdue_invoices() {
+        set_decimals(0);
+        let day = 86_400;
+        assert_eq!(due_badge(now_ts() - 3 * day), "VENCIDA 3d");
+        assert_eq!(due_badge(now_ts()), "vence hoy");
+        assert_eq!(due_badge(now_ts() + 2 * day), "en 2d");
+        assert_eq!(due_badge(0), "", "sin fecha de vencimiento no hay insignia");
+    }
+
+    #[test]
     fn money_formats_with_configured_decimals() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_decimals(2);
@@ -2321,7 +2396,7 @@ mod tests {
             remise: 0.0,
             kind: 0,
         };
-        let d = CreditNoteDlg { invoice_id: 1, reference: "FA1".into(), socid: 1, lines: vec![mk(true, 2.0), mk(false, 3.0)], sel: 0, refund: true };
+        let d = CreditNoteDlg { invoice_id: 1, reference: "FA1".into(), socid: 1, lines: vec![mk(true, 2.0), mk(false, 3.0)], sel: 0, dest: NcDest::Total };
         assert_eq!(d.total(), 2380.0);
         set_decimals(2);
     }
@@ -2507,20 +2582,32 @@ mod e2e {
         assert_eq!(d.lines.len(), 1);
         assert!(d.lines[0].selected);
         assert_eq!(d.total(), 11900.0);
-        assert!(d.refund);
+        assert!(d.dest == NcDest::Total, "el destino por defecto es total");
         key(&mut app, KeyCode::Enter);
         assert!(matches!(app.modal, Modal::None));
         let msg = app.status.clone().unwrap().0;
         assert!(msg.contains("Nota crédito") && msg.contains("reembolsado"), "{msg}");
 
-        // second credit note, kept as customer credit (M toggles the destination)
+        // second credit note: partial refund, the same cycle as a standard invoice
         key(&mut app, KeyCode::F(3));
         key(&mut app, KeyCode::Enter);
         key(&mut app, KeyCode::Enter);
-        key(&mut app, KeyCode::Char('m'));
+        key(&mut app, KeyCode::Char('p'));
+        let Screen::Payment(p) = &app.screen else { panic!("parcial abre la pantalla de pago: {:?}", app.status) };
+        assert!(p.refund, "la pantalla es de reembolso");
+        assert_eq!(p.due(), 11900.0);
+        key(&mut app, KeyCode::Enter); // elige método -> monto
+        typ(&mut app, "5000");
         key(&mut app, KeyCode::Enter);
-        let msg = app.status.clone().unwrap().0;
-        assert!(msg.contains("crédito del cliente"), "{msg}");
+        let Screen::Payment(p) = &app.screen else { panic!("sigue en la pantalla de reembolso: {:?}", app.status) };
+        assert_eq!(p.made.len(), 1, "{:?}", p.error);
+        assert_eq!(p.due(), 6900.0, "reembolso parcial de la nota crédito");
+        // the rest, like any invoice: empty amount = the whole balance
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Char('s'));
+        let Screen::Done(d) = &app.screen else { panic!("reembolso completo: {:?}", app.status) };
+        assert!(d.refund && d.total == 11900.0, "{} {}", d.refund, d.total);
     }
 
     #[test]
@@ -2602,6 +2689,13 @@ mod e2e {
             assert_eq!(p.credit, 90000.0, "el resto del crédito sigue disponible");
             assert!(p.note.as_deref().unwrap_or("").contains("como pago"), "{:?}", p.note);
         }
+
+        // leave the pending invoice (Esc to the confirm, whichever stage, then S)
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Esc);
+        }
+        key(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.screen, Screen::Sale), "{:?}", app.status);
 
         // advance_mode = line: the same credit enters as a negative line of the draft, no validation
         app.cfg.advance_mode = AdvanceMode::Line;
